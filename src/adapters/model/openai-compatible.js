@@ -101,25 +101,13 @@ export class OpenAiCompatibleAdapter {
   }
 
   /**
-   * 重置会话：删除服务端旧会话并轮换 id。
+   * 重置会话：保留服务端旧会话以便后续查询，仅轮换会话 id 切换到新会话。
    * Hermes 的"新会话"语义 = 调用方轮换会话头，模型侧不解析 /new 文本。
    */
   async resetSession(sessionKey, now = new Date()) {
     const key = OpenAiCompatibleAdapter.sanitizeSessionKey(sessionKey);
     const currentTag = OpenAiCompatibleAdapter.getBusinessDateTag(now, this.sessionCutoffHour, this.sessionRotationsPerDay);
     const oldEntry = this.sessionStore.get(key);
-    const oldId = oldEntry?.sessionId;
-    if (oldId) {
-      try {
-        await this.fetchImpl(`${this.baseUrl.replace(/\/v1$/, '')}/api/sessions/${encodeURIComponent(oldId)}`, {
-          method: 'DELETE',
-          headers: this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {},
-          signal: AbortSignal.timeout(8000),
-        });
-      } catch (err) {
-        this.log.debug('删除服务端会话失败（忽略）', { error: err.message });
-      }
-    }
     const prevCounter = (oldEntry?.tag === currentTag && Number.isInteger(oldEntry.counter)) ? oldEntry.counter : 1;
     const nextCounter = prevCounter + 1;
     const counterStr = String(nextCounter).padStart(2, '0');

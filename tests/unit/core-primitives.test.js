@@ -499,6 +499,34 @@ test('跨过 07:00 自动开启新会话，resetSession 带上当前日期 tag',
   assert.equal(adapterCustom.getSessionId('group_1', t5After), 'qq_group_1_20260828');
 });
 
+test('resetSession 保留原有服务端会话（不发送 DELETE 请求）并切换到新会话', async () => {
+  const fetchCalls = [];
+  const adapter = new OpenAiCompatibleAdapter({
+    baseUrl: 'http://127.0.0.1:8642/v1',
+    apiKey: 'test-key',
+    sessionPrefix: 'qq_',
+    sessionHeader: 'X-Hermes-Session-Id',
+    fetchImpl: async (url, init) => {
+      fetchCalls.push({ url: String(url), method: init?.method ?? 'GET' });
+      return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+    },
+  });
+
+  const t = new Date('2026-08-28T12:00:00+08:00');
+  const initialId = adapter.getSessionId('private_3054039169', t);
+  assert.equal(initialId, 'qq_private_3054039169_20260828');
+
+  const newId1 = await adapter.resetSession('private_3054039169', t);
+  assert.equal(newId1, 'qq_private_3054039169_20260828_#02');
+  assert.equal(adapter.getSessionId('private_3054039169', t), newId1);
+
+  const newId2 = await adapter.resetSession('private_3054039169', t);
+  assert.equal(newId2, 'qq_private_3054039169_20260828_#03');
+  assert.equal(adapter.getSessionId('private_3054039169', t), newId2);
+
+  assert.equal(fetchCalls.length, 0, 'resetSession 不得向服务端发起 DELETE 会话请求');
+});
+
 test('getBusinessDateTag 支持一天两次轮转（N=2，07:00/19:00 分界）', () => {
   const before7 = new Date('2026-08-28T06:59:59+08:00');
   const at7 = new Date('2026-08-28T07:00:00+08:00');
