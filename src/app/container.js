@@ -38,6 +38,8 @@ import { ShadowLearnStore } from '../storage/shadow-learn-store.js';
 import { SessionStore } from '../storage/session-store.js';
 import { DedupStore } from '../storage/dedup-store.js';
 import { SendQueueStore } from '../storage/send-queue-store.js';
+import { PiSessionStore } from '../storage/pi-session-store.js';
+import { ProcessProbe } from '../adapters/pi/process-probe.js';
 
 import { buildMiddlewarePipeline } from '../middleware/index.js';
 import { DecisionFlow } from '../orchestration/decision-flow.js';
@@ -124,6 +126,16 @@ export function createContainer(config, overrides = {}) {
   const sendQueueStore = new SendQueueStore({
     cacheDir: config.paths.cacheDir,
     maxAgeMs: config.reply.maxSendAgeMs,
+    logger,
+  });
+  const piSessionStore = overrides.piSessionStore ?? new PiSessionStore({
+    sessionsRoot: config.pi?.sessionsRoot ?? 'F:/harness/.pi/sessions',
+    cacheTtlMs: config.pi?.cacheTtlMs ?? 3000,
+    activeWindowMs: config.pi?.activeWindowMs ?? 300000,
+    logger,
+  });
+  const piProcessProbe = overrides.piProcessProbe ?? new ProcessProbe({
+    cacheTtlMs: config.pi?.cacheTtlMs ?? 3000,
     logger,
   });
   /** 异步唤醒回推的游标/去重记录（必须持久化：重启后只补发没投递过的通知） */
@@ -330,6 +342,8 @@ export function createContainer(config, overrides = {}) {
     portrayalWorker,
     sessionStore,
     memeStore,
+    piSessionStore,
+    piProcessProbe,
     sender,
     sessionSendQueue,
     config,
@@ -422,6 +436,7 @@ export function createContainer(config, overrides = {}) {
     dedupStore,
     sendQueueStore,
     wakeCursorStore,
+    piSessionStore,
     // adapters
     napcatApi,
     mediaIngestor,
@@ -433,6 +448,7 @@ export function createContainer(config, overrides = {}) {
     modelAdapter,
     modelRouter,
     hermesApi,
+    piProcessProbe,
     // orchestration
     pipeline,
     contextFlow,

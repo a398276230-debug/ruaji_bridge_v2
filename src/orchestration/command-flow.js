@@ -20,6 +20,8 @@
  * 误触发主人的急停）。私聊与 @ 到瑞姬 / 叫名字 / 不 @ 人的消息照旧。
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { createOutboundMessage, MESSAGE_TYPES } from '../contracts/messages.js';
 import { PreemptedError } from '../contracts/errors.js';
 import { deriveCommandText, extractAtTargets } from '../adapters/napcat/inbound-normalizer.js';
@@ -27,6 +29,9 @@ import { formatBar, getRelationStage, INITIAL_AFFECTION } from '../storage/affec
 import { stripAffTags } from '../middleware/affection.js';
 import { mergeUnique } from '../storage/portrayal-store.js';
 import { getIdentityRole, canUseCommand } from '../core/permission-policy.js';
+import { splitIntoSegments } from './sentence-splitter.js';
+import { PiSessionStore } from '../storage/pi-session-store.js';
+import { ProcessProbe } from '../adapters/pi/process-probe.js';
 
 import { findCommand } from '../core/command-registry.js';
 import { sendLaneKey } from './session-send-queue.js';
@@ -88,6 +93,16 @@ export class CommandFlow {
     this.portrayalWorker = opts.portrayalWorker ?? null;
     this.sessions = opts.sessionStore ?? null;
     this.memes = opts.memeStore;
+    this.piSessions = opts.piSessionStore ?? (opts.config?.pi ? new PiSessionStore({
+      sessionsRoot: opts.config.pi.sessionsRoot,
+      cacheTtlMs: opts.config.pi.cacheTtlMs,
+      activeWindowMs: opts.config.pi.activeWindowMs,
+      logger: opts.logger,
+    }) : null);
+    this.piProbe = opts.piProcessProbe ?? (opts.config?.pi ? new ProcessProbe({
+      cacheTtlMs: opts.config.pi.cacheTtlMs,
+      logger: opts.logger,
+    }) : null);
     this.sender = opts.sender;
     /** 会话级输出互斥（可选注入）：命令回执不许插进主回复/唤醒通知的分段序列里 */
     this.outputQueue = opts.sessionSendQueue ?? null;
@@ -347,6 +362,384 @@ export class CommandFlow {
       `v2 不再直接执行模型切换脚本。请求的目标: ${arg}。改配置后重启 v2 生效。`,
       '/model',
     );
+  }
+
+  /**
+   * /pi 只读监控命令集：
+   *   /pi                  活跃 Pi 进程概览 + 最近活跃 session 列表
+   *   /pi list [n]         列出最近 n 个（默认 8，上限 20）跨项目 session
+   *   /pi <id前缀>         查看指定 session 元信息、状态与最新一次 assistant 回复
+   *   /pi watch <id前缀>   同上（显式子命令别名）
+   *   /pi last             查看最近更新 session 的最新一次回复
+   *   /pi tail <id> [n]    查看指定 session 最近 n 轮（默认 3 轮）对话摘要
+   *   /pi raw <id前缀>     将指定 session 最新完整回复落盘为 received_files/pi_<shortId>.md
+   *   /pi help             输出简明指令帮助
+   */
+  async _piCommand(inbound, cmd) {
+    if (this.config?.pi?.enabled === false) {
+      return this._reply(inbound, 'Pi 监控命令当前已禁用。', '/pi');
+    }
+    const store = this._getPiSessionStore();
+    const probe = this._getPiProcessProbe();
+
+    const rawArgs = String(cmd ?? '')
+      .replace(/^\/pi\b/i, '')
+      .replace(/\[CQ:[^\]]*\]/g, ' ')
+      .trim();
+    const tokens = rawArgs ? rawArgs.split(/\s+/).filter(Boolean) : [];
+    const first = (tokens[0] || '').toLowerCase();
+
+    if (!first) {
+      return this._piOverview(inbound, store, probe);
+    }
+    if (first === 'help' || first === '帮助' || first === '-h' || first === '--help') {
+      return this._piHelp(inbound);
+    }
+    if (first === 'list') {
+      const requested = tokens[1] ? parseInt(tokens[1], 10) : 8;
+      const limit = Number.isFinite(requested) && requested > 0 ? Math.min(20, Math.max(1, requested)) : 8;
+      return this._piList(inbound, store, limit);
+    }
+    if (first === 'last') {
+      return this._piLast(inbound, store);
+    }
+    if (first === 'tail') {
+      const targetPrefix = tokens[1] || '';
+      if (!targetPrefix) {
+        return this._reply(inbound, '用法：/pi tail <id前缀> [轮数n，默认3]', '/pi');
+      }
+      const requestedTurns = tokens[2] ? parseInt(tokens[2], 10) : 3;
+      const turnsCount = Number.isFinite(requestedTurns) && requestedTurns > 0
+        ? Math.min(10, Math.max(1, requestedTurns))
+        : 3;
+      return this._piTail(inbound, store, targetPrefix, turnsCount);
+    }
+    if (first === 'raw') {
+      const targetPrefix = tokens[1] || '';
+      if (!targetPrefix) {
+        return this._reply(inbound, '用法：/pi raw <id前缀>', '/pi');
+      }
+      return this._piRaw(inbound, store, targetPrefix);
+    }
+    if (first === 'watch') {
+      const targetPrefix = tokens[1] || '';
+      if (!targetPrefix) {
+        return this._reply(inbound, '用法：/pi watch <id前缀>（也可直接发送 /pi <id前缀>）', '/pi');
+      }
+      return this._piWatchByPrefix(inbound, store, targetPrefix);
+    }
+
+    // 其余情况一律将第一个参数视为 session ID 前缀（兼容 /pi <id前缀> 直查）
+    return this._piWatchByPrefix(inbound, store, tokens[0]);
+  }
+
+  _getPiSessionStore() {
+    if (!this.piSessions) {
+      this.piSessions = new PiSessionStore({
+        sessionsRoot: this.config?.pi?.sessionsRoot ?? 'F:/harness/.pi/sessions',
+        cacheTtlMs: this.config?.pi?.cacheTtlMs ?? 3000,
+        activeWindowMs: this.config?.pi?.activeWindowMs ?? 300000,
+        logger: this.log,
+      });
+    }
+    return this.piSessions;
+  }
+
+  _getPiProcessProbe() {
+    if (!this.piProbe) {
+      this.piProbe = new ProcessProbe({
+        cacheTtlMs: this.config?.pi?.cacheTtlMs ?? 3000,
+        logger: this.log,
+      });
+    }
+    return this.piProbe;
+  }
+
+  _formatPiTime(tsOrMs) {
+    if (!tsOrMs) return '未知时间';
+    const ms = typeof tsOrMs === 'number' ? tsOrMs : Date.parse(String(tsOrMs));
+    if (!Number.isFinite(ms)) return String(tsOrMs);
+    const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    const timeStr = new Date(ms).toLocaleString('zh-CN', { hour12: false });
+    if (diffSec < 60) return `${diffSec}秒前 (${timeStr})`;
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前 (${timeStr})`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前 (${timeStr})`;
+    return `${Math.floor(diffSec / 86400)}天前 (${timeStr})`;
+  }
+
+  _piHelp(inbound) {
+    const lines = [
+      '【🥧 /pi 只读监控命令帮助】',
+      '• /pi — 查看运行中 Pi 进程与最近活跃会话概览',
+      '• /pi list [n] — 列出最近 n 个跨项目会话（默认 8，上限 20）',
+      '• /pi <id前缀> — 查看指定会话状态与最新回复（同 /pi watch <id前缀>）',
+      '• /pi last — 查看最近更新会话的最新一次回复',
+      '• /pi tail <id前缀> [n] — 查看指定会话最近 n 轮对话摘要（默认 3 轮）',
+      '• /pi raw <id前缀> — 将最新完整回复落盘至 received_files/pi_<shortId>.md',
+      '• /pi help — 查看本说明',
+      '🔒 纯只读安全模式：不提供结束进程、修改会话或自动续跑功能。',
+    ];
+    return this._reply(inbound, lines.join('\n'), '/pi');
+  }
+
+  async _piOverview(inbound, store, probe) {
+    const activeWindowMs = this.config?.pi?.activeWindowMs ?? 300000;
+    const [processes, activeSessions, recentSessions] = await Promise.all([
+      probe.listPiProcesses(),
+      store.listActiveSessions({ activeWindowMs }),
+      store.listRecentSessions({ limit: 5 }),
+    ]);
+
+    const lines = ['【🥧 Pi 实时监控概览（只读）】'];
+    lines.push(`━━ 运行中进程 (${processes.length}) ━━`);
+    if (processes.length === 0) {
+      lines.push('当前未探测到运行中的 Pi 进程。');
+    } else {
+      for (const p of processes) {
+        const startText = p.startedAt ? ` · 启动: ${this._formatPiTime(p.startedAt)}` : '';
+        lines.push(`• [PID ${p.pid}] ${p.summary}${startText}`);
+      }
+    }
+    lines.push('（注：运行中进程来自 Win32_Process 实时探测，最近更新会话来自 .pi/sessions 文件状态，两者独立展示、不虚构绑定关系）');
+
+    lines.push(`━━ 最近更新会话 (${activeSessions.length} 活跃) ━━`);
+    const shownSessions = activeSessions.length > 0 ? activeSessions : recentSessions.slice(0, 3);
+    if (activeSessions.length === 0 && shownSessions.length > 0) {
+      lines.push(`最近 ${Math.max(1, Math.round(activeWindowMs / 60000))} 分钟内无活跃写入，以下为最近历史会话：`);
+    }
+    if (shownSessions.length === 0) {
+      lines.push('未发现任何 Pi 会话文件。');
+    } else {
+      for (const s of shownSessions) {
+        lines.push(
+          `• [${s.shortId}] ${s.projectName} ｜ ${s.model} ｜ ${this._formatPiTime(s.mtimeMs)} ｜ ${s.statusLabel}`,
+        );
+      }
+      lines.push('💡 发送 /pi <短ID> 查看最新回复，或 /pi list 查看更多会话。');
+    }
+
+    return this._reply(inbound, lines.join('\n'), '/pi');
+  }
+
+  async _piList(inbound, store, limit) {
+    const sessions = await store.listRecentSessions({ limit });
+    if (!sessions.length) {
+      return this._reply(inbound, '未找到任何 Pi 会话记录。', '/pi');
+    }
+    const lines = [`【📂 Pi 最近会话列表（Top ${sessions.length}）】`];
+    sessions.forEach((s, idx) => {
+      lines.push(
+        `${idx + 1}. [${s.shortId}] ${s.projectName} ｜ ${s.model} ｜ ${this._formatPiTime(s.mtimeMs)} ｜ ${s.statusLabel}`,
+      );
+    });
+    lines.push('💡 发送 /pi <短ID> 查看最新回复，/pi tail <短ID> 查看多轮摘要。');
+    return this._reply(inbound, lines.join('\n'), '/pi');
+  }
+
+  async _piLast(inbound, store) {
+    const sessions = await store.listRecentSessions({ limit: 1 });
+    if (!sessions.length) {
+      return this._reply(inbound, '未找到任何 Pi 会话记录。', '/pi');
+    }
+    return this._piRenderWatch(inbound, sessions[0]);
+  }
+
+  async _piWatchByPrefix(inbound, store, prefix) {
+    const resolved = await store.resolveSession(prefix);
+    if (resolved.status === 'not_found') {
+      return this._reply(inbound, `未找到匹配前缀 "${prefix}" 的 Pi 会话。可发送 /pi list 查看最近会话。`, '/pi');
+    }
+    if (resolved.status === 'ambiguous') {
+      return this._reply(inbound, this._formatAmbiguousCandidates(prefix, resolved.candidates), '/pi');
+    }
+    return this._piRenderWatch(inbound, resolved.session);
+  }
+
+  _formatAmbiguousCandidates(prefix, candidates) {
+    const lines = [
+      `⚠️ 前缀 "${prefix}" 命中 ${candidates.length} 个会话，请补长 ID 前缀消除歧义：`,
+    ];
+    for (const c of candidates.slice(0, 8)) {
+      lines.push(`• ${c.id.slice(0, 12)} (${c.id}) ｜ ${c.projectName} ｜ ${this._formatPiTime(c.mtimeMs)}`);
+    }
+    return lines.join('\n');
+  }
+
+  _buildWatchBody(session) {
+    if (!session.hasAssistant) {
+      return '（该会话尚无 assistant 回复记录）';
+    }
+    if (session.status === 'toolUse') {
+      const parts = [`⏳ 当前状态：${session.statusLabel}`];
+      if (session.latestText) {
+        parts.push(session.latestText);
+      } else if (session.stagedText) {
+        parts.push(`【最近一次阶段性回复】\n${session.stagedText}`);
+      } else {
+        parts.push('（当前轮次仅发出工具调用，尚无阶段性文本内容）');
+      }
+      return parts.join('\n\n');
+    }
+    if (session.status === 'error' || session.status === 'aborted') {
+      const parts = [`⚠️ 异常状态：${session.statusLabel}`];
+      const text = session.latestText || session.stagedText;
+      if (text) {
+        parts.push(`【最后输出内容】\n${text}`);
+      }
+      return parts.join('\n\n');
+    }
+    return session.latestText || session.stagedText || '（本轮无文本内容）';
+  }
+
+  _piRenderWatch(inbound, session) {
+    const headerLines = [
+      `【🥧 Pi 会话详情】${session.shortId} (${session.id})`,
+      `📁 项目: ${session.projectName}${session.cwd ? ` (${session.cwd})` : ''}`,
+      `🤖 模型: ${session.model}`,
+      `🕒 更新: ${this._formatPiTime(session.lastActivityAt || session.mtimeMs)}`,
+      `📌 状态: ${session.statusLabel}`,
+      `━━━━━━━━━━━━━━━━━━`,
+    ];
+    const bodyText = this._buildWatchBody(session);
+    const fullText = `${headerLines.join('\n')}\n${bodyText}`;
+    return this._replyPiSegmented(inbound, fullText, session.shortId);
+  }
+
+  async _piTail(inbound, store, prefix, turnsCount) {
+    const res = await store.getRecentTurns(prefix, turnsCount);
+    if (res.status === 'not_found') {
+      return this._reply(inbound, `未找到匹配前缀 "${prefix}" 的 Pi 会话。`, '/pi');
+    }
+    if (res.status === 'ambiguous') {
+      return this._reply(inbound, this._formatAmbiguousCandidates(prefix, res.candidates), '/pi');
+    }
+    const { session, turns } = res;
+    const lines = [
+      `【📜 Pi 最近对话摘要】${session.shortId} ｜ ${session.projectName} ｜ 最近 ${turns.length} 轮`,
+      `当前状态: ${session.statusLabel}`,
+      `━━━━━━━━━━━━━━━━━━`,
+    ];
+    if (!turns.length) {
+      lines.push('（暂无对话记录）');
+    } else {
+      turns.forEach((t, idx) => {
+        const uSnippet = t.userText.replace(/\s+/g, ' ').slice(0, 140);
+        const aRaw = t.assistantText ? t.assistantText.replace(/\s+/g, ' ').slice(0, 220) : '（无文本）';
+        lines.push(`#${idx + 1} 👤 User: ${uSnippet}${t.userText.length > 140 ? '…' : ''}`);
+        lines.push(`   🤖 Assistant [${t.statusLabel}]: ${aRaw}${t.assistantText && t.assistantText.length > 220 ? '…' : ''}`);
+      });
+    }
+    return this._replyPiSegmented(inbound, lines.join('\n'), session.shortId);
+  }
+
+  async _piRaw(inbound, store, prefix) {
+    const resolved = await store.resolveSession(prefix);
+    if (resolved.status === 'not_found') {
+      return this._reply(inbound, `未找到匹配前缀 "${prefix}" 的 Pi 会话。`, '/pi');
+    }
+    if (resolved.status === 'ambiguous') {
+      return this._reply(inbound, this._formatAmbiguousCandidates(prefix, resolved.candidates), '/pi');
+    }
+    const session = resolved.session;
+    const fileName = `pi_${session.shortId}.md`;
+    const relPath = `received_files/${fileName}`;
+    const rootDir = this.config?.paths?.rootDir || process.cwd();
+    const primaryDir = this.config?.pi?.rawDir
+      ? path.resolve(rootDir, this.config.pi.rawDir)
+      : path.resolve(rootDir, 'received_files');
+    const fullPath = path.join(primaryDir, fileName);
+
+    const mdContent = [
+      `# Pi Session ${session.id}`,
+      ``,
+      `- **Short ID**: \`${session.shortId}\``,
+      `- **Project**: \`${session.projectName}\` (\`${session.cwd || 'unknown'}\`)`,
+      `- **Model**: \`${session.model}\``,
+      `- **Status**: ${session.statusLabel}`,
+      `- **Updated At**: ${new Date(session.mtimeMs).toISOString()}`,
+      ``,
+      `## Latest Assistant Output`,
+      ``,
+      this._buildWatchBody(session),
+      ``,
+    ].join('\n');
+
+    try {
+      await fs.promises.mkdir(primaryDir, { recursive: true });
+      await fs.promises.writeFile(fullPath, mdContent, 'utf8');
+
+      // 若 config.paths.receivedFilesDir 显式配置了另一处路径，同步写入一份以兼容两侧查找
+      const configuredReceivedDir = this.config?.paths?.receivedFilesDir
+        ? path.resolve(this.config.paths.receivedFilesDir)
+        : null;
+      if (configuredReceivedDir && configuredReceivedDir !== primaryDir) {
+        await fs.promises.mkdir(configuredReceivedDir, { recursive: true });
+        await fs.promises.writeFile(path.join(configuredReceivedDir, fileName), mdContent, 'utf8');
+      }
+    } catch (err) {
+      this.log.error?.('导出 Pi 会话原始回复失败', { error: err.message, fullPath });
+      return this._reply(inbound, `导出失败：${err.message}`, '/pi');
+    }
+
+    return this._reply(
+      inbound,
+      `✅ 已导出会话 [${session.shortId}] 的最新完整回复：\n📄 相对路径: ${relPath}\n📂 绝对路径: ${fullPath}`,
+      '/pi',
+    );
+  }
+
+  /**
+   * 使用 splitIntoSegments 控制 /pi 输出的分段数与单段长度，超限时自动截断并提示 /pi raw <shortId>
+   */
+  _replyPiSegmented(inbound, text, shortId) {
+    const maxSegments = this.config?.pi?.maxSegments ?? 5;
+    const maxSegmentLength = this.config?.pi?.maxSegmentLength ?? 900;
+
+    // 先交由 splitIntoSegments 按智能句界与单段硬上限切分（保留代码块/引号保护与长句折断）
+    const rawPieces = splitIntoSegments(text, {
+      maxSegments: Math.max(maxSegments, 50),
+      maxSegmentLength,
+    });
+
+    // 在不超过 maxSegmentLength 的前提下将相邻短句聚合成段，避免短卡片被拆成多条零碎消息
+    const packed = [];
+    for (const piece of rawPieces) {
+      if (!piece) continue;
+      if (packed.length === 0) {
+        packed.push(piece);
+        continue;
+      }
+      const prev = packed[packed.length - 1];
+      const candidate = `${prev}\n${piece}`;
+      if (maxSegmentLength > 0 && candidate.length <= maxSegmentLength) {
+        packed[packed.length - 1] = candidate;
+      } else {
+        packed.push(piece);
+      }
+    }
+
+    const truncated = packed.length > maxSegments;
+    const segments = truncated ? packed.slice(0, maxSegments) : packed;
+
+    if (segments.length === 0) {
+      return this._reply(inbound, text || '（空内容）', '/pi');
+    }
+
+    if (truncated) {
+      const notice = `\n\n…（内容过长已截断，完整内容请发送 /pi raw ${shortId} 查看落盘文件 received_files/pi_${shortId}.md）`;
+      const lastIdx = segments.length - 1;
+      const lastSeg = segments[lastIdx];
+      if (maxSegmentLength > notice.length && lastSeg.length + notice.length > maxSegmentLength) {
+        segments[lastIdx] = `${lastSeg.slice(0, maxSegmentLength - notice.length)}${notice}`;
+      } else {
+        segments[lastIdx] = `${lastSeg}${notice}`;
+      }
+    }
+
+    for (let i = 0; i < segments.length; i++) {
+      this._reply(inbound, segments[i], '/pi', { isFirst: i === 0, truncated });
+    }
+    return { handled: true, command: '/pi', segments, truncated };
   }
 
   _liftColdViolenceCommand(inbound) {

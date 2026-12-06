@@ -286,6 +286,17 @@ const DEFAULTS = {
     targets: [],
     injectCount: 10,
   },
+  /**
+   * Pi 会话与进程只读监控（/pi 命令）。
+   */
+  pi: {
+    enabled: true,
+    sessionsRoot: 'F:/harness/.pi/sessions',
+    cacheTtlMs: 3000,
+    activeWindowMs: 300000,
+    maxSegments: 5,
+    maxSegmentLength: 900,
+  },
   logging: {
     level: 'info',
     file: 'ruaji-bridge-v2.log',

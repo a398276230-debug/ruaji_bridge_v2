@@ -19,6 +19,7 @@ const definitions = [
   { id: '/冷暴力', aliases: ['/冷暴力', '/freeze'], arguments: true, handler: '_triggerColdViolenceCommand', favour: true, adminGrantable: true },
   { id: '/收集表情', aliases: ['/收集', '/收集表情', '/collect'], arguments: true, handler: '_startCollect', adminGrantable: true, memberAllowed: true },
   { id: '/完成收集', aliases: ['/完成收集', '/退出收集', '/stop_collect', '/done'], handler: '_stopCollect', adminGrantable: true, memberAllowed: true },
+  { id: '/pi', aliases: ['/pi'], arguments: true, handler: '_piCommand', adminGrantable: true },
 ];
 export const COMMANDS = Object.freeze(definitions.map((entry) => Object.freeze({ ...entry, aliases: Object.freeze(entry.aliases) })));
 export function findCommand(text) {
