@@ -8,7 +8,7 @@
  */
 
 import fs from 'node:fs';
-import { DEFAULTS } from '../../core/config.js';
+import { DEFAULTS, validateHandoffConfig } from '../../core/config.js';
 import path from 'node:path';
 import { commandCatalog, normalizeAdminCommands } from '../../core/command-registry.js';
 import { normalizeRateLimitList, toConfigRateLimitEntry, normalizeGroupRateLimitList, toConfigGroupRateLimitEntry } from '../../core/rate-limit-policy.js';
@@ -38,8 +38,19 @@ function isMasked(str) {
   return typeof str === 'string' && (str.includes('••••') || str.includes('***'));
 }
 
+/** 只暴露 handoff 的契约字段，避免 example 里的 _comment 混进面板表单与保存载荷。 */
+function handoffConfig(value) {
+  const result = { ...DEFAULTS.handoff };
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const key of Object.keys(DEFAULTS.handoff)) {
+      if (Object.hasOwn(value, key)) result[key] = value[key];
+    }
+  }
+  return result;
+}
+
 export function createConfigApi(deps) {
-  const { config, memeStore, portrayalStore, sessionStore, modelAdapter, logger, fetchImpl = fetch } = deps;
+  const { config, memeStore, portrayalStore, sessionStore, modelAdapter, handoffCoordinator, logger, fetchImpl = fetch } = deps;
   const log = logger?.child({ component: 'web-config' }) ?? console;
 
   /** 配置落盘位置。走 paths.configFile，测试会把它指到临时目录以免覆盖实盘配置 */
@@ -104,6 +115,7 @@ export function createConfigApi(deps) {
           stream: config.model?.stream !== false,
           maxRetries: config.model?.maxRetries ?? 0,
         },
+        handoff: handoffConfig(config.handoff),
         wake: {
           mode: config.wake?.mode ?? 'both',
           namePattern: config.wake?.namePattern ?? '(^|[\\s，,。.!！?？~、；;:：])瑞姬',
@@ -277,6 +289,10 @@ export function createConfigApi(deps) {
 
       const updates = body;
       const errors = [];
+
+      if (updates.handoff !== undefined && (!updates.handoff || typeof updates.handoff !== 'object' || Array.isArray(updates.handoff))) {
+        errors.push('handoff 必须为配置对象');
+      }
 
       // 1. 基础校验
       const tp = updates.toolProgress;
@@ -525,6 +541,15 @@ export function createConfigApi(deps) {
         diskConfig.model = m;
       }
 
+      if (updates.handoff) {
+        const handoff = handoffConfig({
+          ...config.handoff,
+          ...(diskConfig.handoff || {}),
+          ...updates.handoff,
+        });
+        diskConfig.handoff = handoff;
+      }
+
       if (updates.meme) {
         const mem = { ...(diskConfig.meme || {}) };
         if (updates.meme.autoCollect != null) mem.autoCollect = Boolean(updates.meme.autoCollect);
@@ -691,6 +716,18 @@ export function createConfigApi(deps) {
         };
       }
 
+      // handoff 的开启前置条件同时依赖 model；必须在完整合并后按启动校验的同一函数复核。
+      if (diskConfig.handoff !== undefined) {
+        errors.push(...validateHandoffConfig(diskConfig.handoff, {
+          ...DEFAULTS.model,
+          ...config.model,
+          ...(diskConfig.model || {}),
+        }));
+      }
+      if (errors.length > 0) {
+        return { status: 400, body: { error: [...new Set(errors)].join('; ') } };
+      }
+
       // 3. 原子落盘
       try {
         const tmpPath = `${configPath}.tmp_${Date.now()}`;
@@ -729,6 +766,11 @@ export function createConfigApi(deps) {
         config.model.sessionRotationsPerDay = diskConfig.model.sessionRotationsPerDay;
         // 轮转次数同理：构造时取好，必须热推给活着的实例
         if (modelAdapter) modelAdapter.sessionRotationsPerDay = diskConfig.model.sessionRotationsPerDay;
+      }
+      if (diskConfig.handoff !== undefined) {
+        config.handoff = handoffConfig(diskConfig.handoff);
+        // 协调器现读同一个 config 对象；启用后补启巡检，关闭时 tick/beforeReply 会立即早退。
+        if (config.handoff.enabled) handoffCoordinator?.start();
       }
       if (diskConfig.context) Object.assign(config.context, diskConfig.context);
       if (diskConfig.lorebook) {

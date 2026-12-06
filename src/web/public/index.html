@@ -838,6 +838,56 @@
           </div>
         </div>
 
+        <!-- 每日会话交接：时间均按北京时间 (UTC+8) -->
+        <div class="cfg-card">
+          <div class="cfg-card-header">
+            <span class="cfg-icon">🌅</span>
+            <h3>每日会话交接 (handoff)</h3>
+          </div>
+          <div class="cfg-card-body">
+            <div class="field-row-checks">
+              <label class="check">
+                <input type="checkbox" id="cfg-handoff-enabled"> 启用每日会话交接
+              </label>
+            </div>
+            <span class="field-desc">在每日模型会话分界前生成内部摘要，分界后注入新会话；旧会话随后封存，不再接收异步回执。所有时间均为 <strong>北京时间 (UTC+8)</strong>。</span>
+            <div class="field-row">
+              <label>准备时间 · 小时
+                <input type="number" id="cfg-handoff-prepare-hour" min="0" max="23" step="1" placeholder="自动：分界前 20 分钟">
+                <span class="field-desc">留空跟随模型分界，默认提前 20 分钟</span>
+              </label>
+              <label>准备时间 · 分钟
+                <input type="number" id="cfg-handoff-prepare-minute" min="0" max="59" step="1" placeholder="自动：默认 40">
+                <span class="field-desc">留空使用自动准备时间的分钟</span>
+              </label>
+            </div>
+            <div class="field-row">
+              <label>投递时间 · 小时
+                <input type="number" id="cfg-handoff-deliver-hour" min="0" max="23" step="1" placeholder="自动：模型分界">
+                <span class="field-desc">留空跟随模型每日分界</span>
+              </label>
+              <label>投递时间 · 分钟
+                <input type="number" id="cfg-handoff-deliver-minute" min="0" max="59" step="1" placeholder="自动：00">
+                <span class="field-desc">留空按整点投递</span>
+              </label>
+            </div>
+            <div class="field-row">
+              <label>投递方式
+                <select id="cfg-handoff-deliver-mode">
+                  <option value="immediate">immediate · 定时主动投递</option>
+                  <option value="first_message">first_message · 随首轮回复注入</option>
+                </select>
+                <span class="field-desc"><code>immediate</code> 到点主动创建新会话并静默注入；<code>first_message</code> 等新周期首条正常消息，不创建冷会话。</span>
+              </label>
+              <label>交接记录保留天数
+                <input type="number" id="cfg-handoff-retain-days" min="1" max="30" step="1" placeholder="3">
+                <span class="field-desc">1-30 天；只清理过期内部记录，不删除 Hermes 原会话</span>
+              </label>
+            </div>
+            <div class="handoff-preview" id="cfg-handoff-preview" role="status">正在计算生效时间…</div>
+          </div>
+        </div>
+
         <!-- 卡片 4: 快速应答与长任务派发 -->
         <div class="cfg-card">
           <div class="cfg-card-header">

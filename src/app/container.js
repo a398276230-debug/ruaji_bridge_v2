@@ -215,7 +215,8 @@ export function createContainer(config, overrides = {}) {
     ?? createModelAdapter(config, { logger, fetchImpl, sessionStore: modelSessionStore });
   const modelRouter = new ModelRouter({ defaultAdapter: modelAdapter, logger });
   // 交接是上游会话写入；影子运行或关闭副作用时不启动。
-  const handoffCoordinator = config.handoff?.enabled && config.mode !== 'shadow' && config.reply.sideEffectsEnabled !== false
+  // 即使 handoff 当前关闭也保留实例，面板开启时才能无需重启补启巡检。
+  const handoffCoordinator = config.mode !== 'shadow' && config.reply.sideEffectsEnabled !== false
     ? new HandoffCoordinator({
         config, logger, modelRouter, modelSessionStore, sessionStore,
         store: new HandoffStore({ cacheDir: config.paths.cacheDir, sessionPrefix: config.model.sessionPrefix, logger }),

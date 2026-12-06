@@ -219,7 +219,7 @@ test('工具进度前端实际回显与保存：分隔符、空项、布尔值�
   };
   const errors = [];
   const submissions = [];
-  let config = {};
+  let config = { handoff: { ...DEFAULTS.handoff } };
   const context = vm.createContext({
     $, esc: (s) => s, formatRateLimitEntry: String, formatGroupRateLimitEntry: String,
     document: { querySelectorAll: () => [] },
@@ -241,7 +241,7 @@ test('工具进度前端实际回显与保存：分隔符、空项、布尔值�
   assert.equal($('#cfg-tool-progress-private-enabled').checked, false);
   assert.equal($('#cfg-tool-progress-max-messages').value, '8');
   assert.equal($('#cfg-tool-progress-min-interval').value, '1500');
-  config = { toolProgress: { enabled: true, privateEnabled: false, groupWhitelist: [777777, '888888'], privateWhitelist: ['123456'], maxMessagesPerTurn: 12, minIntervalMs: 0 } };
+  config = { handoff: { ...DEFAULTS.handoff }, toolProgress: { enabled: true, privateEnabled: false, groupWhitelist: [777777, '888888'], privateWhitelist: ['123456'], maxMessagesPerTurn: 12, minIntervalMs: 0 } };
   await context.renderSettings();
   assert.equal($('#cfg-tool-progress-group-whitelist').value, '777777, 888888');
   assert.equal($('#cfg-tool-progress-private-whitelist').value, '123456');
@@ -261,6 +261,13 @@ test('工具进度前端实际回显与保存：分隔符、空项、布尔值�
   $('#cfg-tool-progress-min-interval').value = '0';
   await context.saveSettings();
   assert.deepEqual(errors, []);
+  assert.deepEqual(submissions[0].handoff, DEFAULTS.handoff);
+  assert.equal(context.nullableHandoffInt('', '准备时间', 23), null);
+  assert.equal(context.nullableHandoffInt('0', '准备时间', 23), 0);
+  assert.throws(() => context.nullableHandoffInt('24', '准备时间', 23), /0-23/);
+  assert.ok(html.includes('id="cfg-handoff-prepare-hour"'));
+  assert.ok(html.includes('id="cfg-handoff-deliver-mode"'));
+  assert.ok(app.includes('updateHandoffPreview'));
   assert.deepEqual(submissions[0].toolProgress, {
     enabled: false, privateEnabled: true, showDetail: false, groupWhitelist: ['777777', '888888', '999999'],
     privateWhitelist: [], maxMessagesPerTurn: 25, minIntervalMs: 0,
@@ -273,6 +280,111 @@ test('工具进度前端实际回显与保存：分隔符、空项、布尔值�
     assert.equal($('#cfg-save').disabled, false);
   }
   assert.equal(errors.length, 6);
+});
+
+test('每日会话交接配置：默认回显、null/自定义时间、部分更新与持久化', async () => {
+  await withPanel({}, async ({ container, base, get }) => {
+    const put = (body) => fetch(`${base}/api/config`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    assert.deepEqual((await get('/api/config')).body.config.handoff, DEFAULTS.handoff);
+    const expected = {
+      enabled: false,
+      prepareHour: null,
+      prepareMinute: null,
+      deliverHour: 8,
+      deliverMinute: 5,
+      deliverMode: 'first_message',
+      retainDays: 7,
+    };
+    assert.equal((await put({ handoff: expected })).status, 200);
+    assert.deepEqual(container.config.handoff, expected);
+    assert.deepEqual((await get('/api/config')).body.config.handoff, expected);
+    assert.deepEqual(JSON.parse(fs.readFileSync(container.config.paths.configFile, 'utf8')).handoff, expected);
+
+    assert.equal((await put({ handoff: { prepareMinute: 0 } })).status, 200);
+    expected.prepareMinute = 0;
+    assert.deepEqual(container.config.handoff, expected, '部分更新不能丢掉 null 或其它字段');
+    assert.deepEqual((await get('/api/config')).body.config.handoff, expected);
+  });
+});
+
+test('每日会话交接配置：非法范围与开启前置条件被拒绝且不落盘', async () => {
+  await withPanel({}, async ({ container, base }) => {
+    const file = container.config.paths.configFile;
+    const diskBefore = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+    const memoryBefore = structuredClone(container.config.handoff);
+    const invalid = [
+      null, [], 'on',
+      { enabled: 'true' },
+      { prepareHour: -1 }, { prepareHour: 24 }, { prepareHour: 1.5 },
+      { prepareMinute: 60 }, { deliverHour: 24 }, { deliverMinute: -1 },
+      { retainDays: 0 }, { retainDays: 31 }, { retainDays: 1.5 },
+      { deliverMode: 'unknown' },
+      { enabled: true, prepareHour: 7, prepareMinute: 0 },
+      { enabled: true, deliverHour: 6, deliverMinute: 59 },
+    ];
+    for (const handoff of invalid) {
+      const res = await fetch(`${base}/api/config`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ handoff, logging: { level: 'debug' } }),
+      });
+      assert.equal(res.status, 400, JSON.stringify(handoff));
+      assert.match((await res.json()).error, /handoff/);
+      assert.deepEqual(container.config.handoff, memoryBefore);
+      assert.equal(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null, diskBefore);
+    }
+    for (const model of [
+      { baseUrl: 'http://127.0.0.1:8642/v1', model: 'hermes-agent', provider: 'other' },
+      { baseUrl: 'http://127.0.0.1:8642/v1', model: 'hermes-agent', sessionHeader: 'Other-Header' },
+    ]) {
+      const res = await fetch(`${base}/api/config`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, handoff: { enabled: true } }),
+      });
+      assert.equal(res.status, 400, JSON.stringify(model));
+      assert.match((await res.json()).error, /openai-compatible|X-Hermes-Session-Id/);
+      assert.deepEqual(container.config.handoff, memoryBefore);
+      assert.equal(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null, diskBefore);
+    }
+    const laterPeriod = await fetch(`${base}/api/config`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: { baseUrl: 'http://127.0.0.1:8642/v1', model: 'hermes-agent', sessionRotationsPerDay: 2 },
+        handoff: { enabled: true, deliverHour: 19, deliverMinute: 0 },
+      }),
+    });
+    assert.equal(laterPeriod.status, 400);
+    assert.match((await laterPeriod.json()).error, /后续模型周期/);
+    assert.deepEqual(container.config.handoff, memoryBefore);
+    assert.equal(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null, diskBefore);
+  });
+});
+
+test('每日会话交接配置：面板开启时热启动原本关闭的协调器', async () => {
+  await withPanel({ configOverrides: { reply: { sideEffectsEnabled: true } } }, async ({ container, base, get }) => {
+    assert.ok(container.handoffCoordinator, '关闭开关也应保留协调器实例');
+    assert.equal(container.handoffCoordinator.isExpired('qq_group_777_20260922_1'), false, '关闭时不得封存旧会话');
+    let starts = 0;
+    container.handoffCoordinator.start = () => { starts += 1; };
+    const res = await fetch(`${base}/api/config`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ handoff: { enabled: true } }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(starts, 1);
+    assert.equal(container.config.handoff.enabled, true);
+    assert.equal((await get('/api/config')).body.config.handoff.enabled, true);
+
+    const disabled = await fetch(`${base}/api/config`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ handoff: { enabled: false, deliverMode: 'immediate_silent' } }),
+    });
+    assert.equal(disabled.status, 200, '兼容别名仍应可保存');
+    assert.equal(starts, 1, '关闭时不应重复启动');
+    assert.equal(container.config.handoff.enabled, false);
+    assert.equal(container.config.handoff.deliverMode, 'immediate_silent');
+  });
 });
 
 test('静态首页与前端资源可访问', async () => {

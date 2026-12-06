@@ -144,6 +144,7 @@ export class HandoffCoordinator {
 
   /** 日期轮转是第二道硬门禁：停机时被覆盖、保留期删除的旧映射也不会复活。 */
   isExpired(sessionId, now = this.now()) {
+    if (this.config.handoff.enabled !== true) return false;
     const parsed = parseHandoffSession(sessionId, this.prefix);
     if (!parsed) return false;
     if (compareHandoffTags(parsed.tag, this._clock(now).tag) < 0) return true;

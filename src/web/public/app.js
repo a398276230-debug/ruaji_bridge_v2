@@ -1871,6 +1871,51 @@ async function renderLorebooks() {
 
 let loadedConfigData = null;
 
+function nullableHandoffInt(value, label, max) {
+  const text = String(value ?? '').trim();
+  if (text === '') return null;
+  const number = Number(text);
+  if (!Number.isInteger(number) || number < 0 || number > max) {
+    throw new Error(`${label}应为 0-${max} 的整数，或留空自动`);
+  }
+  return number;
+}
+
+function formatHandoffClock(minutes) {
+  const normalized = ((minutes % 1440) + 1440) % 1440;
+  return `${String(Math.floor(normalized / 60)).padStart(2, '0')}:${String(normalized % 60).padStart(2, '0')}`;
+}
+
+function updateHandoffPreview() {
+  const preview = $('#cfg-handoff-preview');
+  if (!preview) return;
+  try {
+    const cutoffHour = nullableHandoffInt($('#cfg-model-cutoff-hour').value, '模型分界小时', 23) ?? 7;
+    const rotations = Number($('#cfg-model-rotations').value) || 1;
+    const cutoff = cutoffHour * 60;
+    const defaultPrepare = (cutoff + 1440 - 20) % 1440;
+    const prepareHour = nullableHandoffInt($('#cfg-handoff-prepare-hour').value, '准备时间小时', 23);
+    const prepareMinute = nullableHandoffInt($('#cfg-handoff-prepare-minute').value, '准备时间分钟', 59);
+    const deliverHour = nullableHandoffInt($('#cfg-handoff-deliver-hour').value, '投递时间小时', 23);
+    const deliverMinute = nullableHandoffInt($('#cfg-handoff-deliver-minute').value, '投递时间分钟', 59);
+    const prepare = (prepareHour ?? Math.floor(defaultPrepare / 60)) * 60 + (prepareMinute ?? defaultPrepare % 60);
+    const deliver = (deliverHour ?? cutoffHour) * 60 + (deliverMinute ?? 0);
+    const lead = (cutoff - prepare + 1440) % 1440;
+    const period = 1440 / rotations;
+    const timingOk = lead > 0 && lead < period && deliver >= cutoff && deliver - cutoff < period;
+    const model = loadedConfigData?.model || {};
+    const modelOk = model.provider === 'openai-compatible'
+      && String(model.sessionHeader || '').toLowerCase() === 'x-hermes-session-id';
+    const mode = $('#cfg-handoff-deliver-mode').value;
+    const modeText = mode === 'first_message' ? '随新周期首轮正常回复注入' : '到点主动建新会话静默投递';
+    if (preview.dataset) preview.dataset.state = timingOk && modelOk ? 'ok' : 'warn';
+    preview.textContent = `生效时间：${formatHandoffClock(prepare)} 准备 → ${formatHandoffClock(deliver)} ${modeText}（提前 ${lead} 分钟）。${timingOk ? '' : '时间不符合分界前最后一周期/分界后第一周期约束。'}${modelOk ? '' : ' 需要 openai-compatible 模型及 X-Hermes-Session-Id 会话头。'}`;
+  } catch (err) {
+    if (preview.dataset) preview.dataset.state = 'warn';
+    preview.textContent = err.message;
+  }
+}
+
 async function renderSettings() {
   const d = await api('/api/config');
   loadedConfigData = d.config;
@@ -1971,6 +2016,17 @@ async function renderSettings() {
     ? '已配置独立密钥（留空或掩码保持不变）'
     : `未配置独立 Key（优先读取环境变量 ${esc(d.config.model?.apiKeyEnv || 'HERMES_API_KEY')}）`;
 
+  // 每日会话交接：空字符串保留为 null，由后端按模型分界计算默认值。
+  const handoff = { ...(d.config.handoff || {}) };
+  $('#cfg-handoff-enabled').checked = handoff.enabled === true;
+  $('#cfg-handoff-prepare-hour').value = handoff.prepareHour ?? '';
+  $('#cfg-handoff-prepare-minute').value = handoff.prepareMinute ?? '';
+  $('#cfg-handoff-deliver-hour').value = handoff.deliverHour ?? '';
+  $('#cfg-handoff-deliver-minute').value = handoff.deliverMinute ?? '';
+  $('#cfg-handoff-deliver-mode').value = handoff.deliverMode === 'first_message' ? 'first_message' : 'immediate';
+  $('#cfg-handoff-retain-days').value = handoff.retainDays ?? 3;
+  updateHandoffPreview();
+
   // 4. Fast Ack
   $('#cfg-fastack-enabled').checked = Boolean(d.config.fastAck?.enabled);
   $('#cfg-fastack-msg').value = d.config.fastAck?.message ?? '';
@@ -2064,7 +2120,22 @@ async function saveSettings() {
       throw new Error('工具进度最小播报间隔应为非负有限毫秒数');
     }
 
+    const retainDays = Number($('#cfg-handoff-retain-days').value);
+    if (!Number.isInteger(retainDays) || retainDays < 1 || retainDays > 30) {
+      throw new Error('交接记录保留天数应为 1-30 的整数');
+    }
+    const handoff = {
+      enabled: $('#cfg-handoff-enabled').checked,
+      prepareHour: nullableHandoffInt($('#cfg-handoff-prepare-hour').value, '准备时间小时', 23),
+      prepareMinute: nullableHandoffInt($('#cfg-handoff-prepare-minute').value, '准备时间分钟', 59),
+      deliverHour: nullableHandoffInt($('#cfg-handoff-deliver-hour').value, '投递时间小时', 23),
+      deliverMinute: nullableHandoffInt($('#cfg-handoff-deliver-minute').value, '投递时间分钟', 59),
+      deliverMode: $('#cfg-handoff-deliver-mode').value,
+      retainDays,
+    };
+
     const payload = {
+      handoff,
       toolProgress: {
         enabled: $('#cfg-tool-progress-enabled').checked,
         showDetail: $('#cfg-tool-progress-show-detail').checked,
@@ -2554,6 +2625,14 @@ function bind() {
   $('#cfg-test-vision-btn').onclick = () => testModelConnection('vision');
   $('#cfg-test-matcher-btn').onclick = () => testModelConnection('matcher');
   $('#cfg-test-model-btn').onclick = () => testModelConnection('main');
+  for (const id of [
+    'cfg-handoff-enabled', 'cfg-handoff-prepare-hour', 'cfg-handoff-prepare-minute',
+    'cfg-handoff-deliver-hour', 'cfg-handoff-deliver-minute', 'cfg-handoff-deliver-mode',
+    'cfg-handoff-retain-days', 'cfg-model-cutoff-hour', 'cfg-model-rotations',
+  ]) {
+    $(`#${id}`).oninput = updateHandoffPreview;
+    $(`#${id}`).onchange = updateHandoffPreview;
+  }
 }
 
 bind();
