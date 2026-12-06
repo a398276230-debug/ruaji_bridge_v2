@@ -123,6 +123,7 @@ export class OpenAiCompatibleAdapter {
    * @param {(chunk: string) => void} [opts.onText] 流式回调，每收到一段文本触发
    * @param {(event: {id: string|null, name: string, status: string, args?: object, label?: string}) => void} [opts.onToolProgress] 工具开始通知（仅调用侧参数/摘要，不含结果）
    * @param {AbortSignal} [opts.signal]
+   * @param {number} [opts.maxRetries] 单次调用重试上限；交接等持久写入不能自动重发
    * @returns {Promise<object>} ModelResponse
    */
   async generate(modelRequest, opts = {}) {
@@ -136,7 +137,9 @@ export class OpenAiCompatibleAdapter {
     }
 
     let lastError = null;
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+    const maxRetries = opts.maxRetries ?? this.maxRetries;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      opts.signal?.throwIfAborted();
       // 本次尝试是否已经把可见文本交给消费者（onText）。一旦吐过字，重试就会
       // 从头再流一遍，消费者那边看到的就是「第一段话发两遍」。
       const streamState = { emitted: false };
@@ -156,7 +159,7 @@ export class OpenAiCompatibleAdapter {
           });
           throw err;
         }
-        if (attempt < this.maxRetries) {
+        if (attempt < maxRetries) {
           this.log.warn('模型调用失败，重试', {
             attempt: attempt + 1,
             correlationId: modelRequest.correlationId,

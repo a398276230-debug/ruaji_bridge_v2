@@ -1,9 +1,9 @@
 /**
  * adapters/hermes/hermes-api.js — Hermes 管理 API 的最小只读客户端
  *
- * 只做两件事：
- *   1. GET /api/sessions                      —— 列会话（message_count / parent_session_id）
- *   2. GET /api/sessions/{id}/messages        —— 读会话 transcript（含 display_kind）
+ *   GET /api/sessions                      —— 列会话（message_count / parent_session_id）
+ *   GET /api/sessions/{id}                 —— 补查列表缺失的祖先关系
+ *   GET /api/sessions/{id}/messages        —— 读会话 transcript（含 display_kind）
  *
  * 为什么需要它：Hermes 的 API Server 是无状态 HTTP 通道，声明了
  * supports_async_delivery=False，后台任务结束后无法主动 push，只能把结果写回
@@ -78,6 +78,10 @@ export class HermesSessionApi {
   /** GET /api/sessions —— 列出持久化会话 */
   listSessions({ source = 'api_server', limit = 200 } = {}) {
     return this._get('/api/sessions', { query: { source, limit } });
+  }
+
+  fetchSession(sessionId) {
+    return this._get(`/api/sessions/${encodeURIComponent(sessionId)}`);
   }
 
   /** GET /api/sessions/{id}/messages —— 读会话 transcript */

@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ConfigError } from '../contracts/errors.js';
+import { HANDOFF_MODES, handoffTimes } from '../contracts/daily-handoff.js';
 
 const DEFAULTS = {
   mode: 'live',
@@ -45,6 +46,16 @@ const DEFAULTS = {
     timeoutMs: 1800000,
     stream: true,
     maxRetries: 0,
+  },
+  // UTC+8。null 跟随模型分界；准备默认提前 20 分钟。主动模式定时建会话，首消息模式不建冷会话。
+  handoff: {
+    enabled: false,
+    prepareHour: null,
+    prepareMinute: null,
+    deliverHour: null,
+    deliverMinute: 0,
+    deliverMode: 'immediate',
+    retainDays: 3,
   },
   wake: { mode: 'both', namePattern: '(^|[\\s，,。.!！?？~、；;:：])瑞姬' },
   /**
@@ -345,6 +356,14 @@ const ENV_OVERRIDES = [
   ['RUAJI_V2_MODEL_NAME', 'model.model', String],
   ['RUAJI_V2_MODEL_SESSION_CUTOFF_HOUR', 'model.sessionCutoffHour', Number],
   ['RUAJI_V2_MODEL_SESSION_ROTATIONS_PER_DAY', 'model.sessionRotationsPerDay', Number],
+  ['RUAJI_V2_HANDOFF_ENABLED', 'handoff.enabled', (v) => /^(?:1|true|on|yes)$/i.test(v) ? true
+    : /^(?:0|false|off|no)$/i.test(v) ? false : v],
+  ['RUAJI_V2_HANDOFF_PREPARE_HOUR', 'handoff.prepareHour', Number],
+  ['RUAJI_V2_HANDOFF_PREPARE_MINUTE', 'handoff.prepareMinute', Number],
+  ['RUAJI_V2_HANDOFF_DELIVER_HOUR', 'handoff.deliverHour', Number],
+  ['RUAJI_V2_HANDOFF_DELIVER_MINUTE', 'handoff.deliverMinute', Number],
+  ['RUAJI_V2_HANDOFF_DELIVER_MODE', 'handoff.deliverMode', String],
+  ['RUAJI_V2_HANDOFF_RETAIN_DAYS', 'handoff.retainDays', Number],
   ['RUAJI_V2_HEALTH_PORT', 'health.port', Number],
   ['RUAJI_V2_WEB_ENABLED', 'web.enabled', toBool],
   ['RUAJI_V2_WEB_PORT', 'web.port', Number],
@@ -543,6 +562,31 @@ function validate(config) {
   }
   if (!config.identity.robotId) errors.push('identity.robotId 缺失（缺了就无法过滤自身消息与判定 @）');
   if (!config.identity.ownerId) errors.push('identity.ownerId 缺失（缺了主人特权与打断特权都会失效）');
+  const handoff = config.handoff;
+  if (!isPlainObject(handoff)) {
+    errors.push('handoff 非法（应为配置对象）');
+  } else {
+    if (typeof handoff.enabled !== 'boolean') errors.push('handoff.enabled 非法（应为布尔值）');
+    if (!Object.hasOwn(HANDOFF_MODES, handoff.deliverMode)) errors.push('handoff.deliverMode 非法（应为 immediate / first_message；兼容 immediate_silent / lazy_first_message）');
+    if (!Number.isInteger(handoff.retainDays) || handoff.retainDays < 1 || handoff.retainDays > 30) {
+      errors.push('handoff.retainDays 非法（应为 1-30 的整数）');
+    }
+    for (const [key, max] of Object.entries({ prepareHour: 23, prepareMinute: 59, deliverHour: 23, deliverMinute: 59 })) {
+      const value = handoff[key];
+      if (value !== null && (!Number.isInteger(value) || value < 0 || value > max)) errors.push(`handoff.${key} 非法（应为 null 或 0-${max} 的整数）`);
+    }
+    if (handoff.enabled === true) {
+      const { cutoff, deliver, leadMinutes } = handoffTimes(handoff, config.model);
+      const periodMinutes = 1440 / Number(config.model.sessionRotationsPerDay ?? 1);
+      // 只交接每日主分界；多轮转时准备必须落在最后一轮，投递必须在新日期第一轮内。
+      if (!(leadMinutes > 0 && leadMinutes < periodMinutes)) errors.push('handoff 准备时间必须在每日分界前的最后一个模型周期内');
+      if (!(deliver >= cutoff && deliver - cutoff < periodMinutes)) errors.push('handoff 投递时间不能早于模型分界或落入后续模型周期');
+      if (config.model.provider !== 'openai-compatible' || String(config.model.sessionHeader).toLowerCase() !== 'x-hermes-session-id') {
+        errors.push('handoff 需要 Hermes openai-compatible 模型及 X-Hermes-Session-Id 会话头');
+      }
+    }
+  }
+
   if (!['at', 'name', 'both'].includes(config.wake.mode)) {
     errors.push(`wake.mode 非法: ${config.wake.mode}`);
   }

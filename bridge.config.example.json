@@ -54,6 +54,17 @@
     "maxRetries": 0
   },
 
+  "handoff": {
+    "_comment": "北京时间。null 跟随 model.sessionCutoffHour：默认 06:40 准备、07:00 投递。immediate 主动建新会话；first_message 随首轮正常回复注入，不建冷会话。环境覆盖：RUAJI_V2_HANDOFF_ENABLED / PREPARE_HOUR / PREPARE_MINUTE / DELIVER_HOUR / DELIVER_MINUTE / DELIVER_MODE / RETAIN_DAYS（均带 RUAJI_V2_HANDOFF_ 前缀）。",
+    "enabled": false,
+    "prepareHour": null,
+    "prepareMinute": null,
+    "deliverHour": null,
+    "deliverMinute": 0,
+    "deliverMode": "immediate",
+    "retainDays": 3
+  },
+
   "wake": {
     "mode": "both",
     "namePattern": "(^|[\\s，,。.!！?？~、；;:：])BOT_NAME"

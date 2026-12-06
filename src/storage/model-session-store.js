@@ -132,6 +132,10 @@ export class ModelSessionStore {
     return this.sessions.get(key) ?? null;
   }
 
+  entries() {
+    return this.sessions.entries();
+  }
+
   set(key, entry) {
     this.sessions.set(key, entry);
     this.save();

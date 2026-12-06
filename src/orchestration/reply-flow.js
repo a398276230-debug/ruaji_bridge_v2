@@ -69,6 +69,7 @@ export class ReplyFlow {
     this.fastAck = opts.fastAck ?? null;
     this.memeMatcher = opts.memeMatcher ?? null;
     this.trace = opts.traceCollector ?? null;
+    this.handoff = opts.handoffCoordinator ?? null;
     /** 会话级输出互斥（可选注入；不注入就退回旧的直接 enqueue 行为） */
     this.outputQueue = opts.sessionSendQueue ?? null;
     this.log = opts.logger?.child({ component: 'reply-flow' }) ?? console;
@@ -237,8 +238,22 @@ export class ReplyFlow {
 
     let response;
     try {
+      // 在实际请求前领取，不在上下文收集、排队或 fastAck 时消耗；正常轮固定到领取时的 Hermes ID。
+      // 不将内部交接复制进 QQ 出站元数据、LLM_REQUEST 事件或面板 prompt trace。
+      const handoff = await this.handoff?.beforeReply(inbound, signal);
+      if (handoff?.sessionOverrideId) modelRequest.sessionOverrideId = handoff.sessionOverrideId;
+      if (handoff?.contextPrefix) {
+        const content = Array.isArray(userMessage)
+          ? [{ type: 'text', text: handoff.contextPrefix }, ...userMessage]
+          : handoff.contextPrefix + userMessage;
+        modelRequest.messages = assembleLorebook({
+          systemText: `${systemText}\n\n${handoff.systemRule}`, userMessage: content, contextBlocks,
+        }).messages;
+      }
+      if (signal?.aborted) return { status: 'preempted', segments: state.segments, response: null };
       response = await this.models.generate(modelRequest, {
         signal,
+        ...(handoff?.contextPrefix ? { maxRetries: 0 } : {}),
         onToolProgress: isToolProgressEnabled(this.config, inbound) ? reportToolProgress : undefined,
         onText: (chunk) => {
           for (const segment of splitter.push(chunk)) {
@@ -247,6 +262,7 @@ export class ReplyFlow {
           }
         },
       });
+      handoff?.confirm?.();
     } catch (err) {
       // 异常/打断也要收束已排队的工作，不能在租约释放后才发送残留进度。
       await state.chain;

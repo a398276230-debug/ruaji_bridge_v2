@@ -114,6 +114,7 @@ export class Lifecycle {
     this.c.websocket.connect();
 
     this.started = true;
+    this.c.handoffCoordinator?.start();
     this._installSignalHandlers();
     this.log.info('RUAJI Bridge v2 已就绪', {
       healthPort: config.health.port,
@@ -174,6 +175,7 @@ export class Lifecycle {
     this.c.inputStatus?.stop();
     this.c.sessionStore.clearAllTimers();
     try { this.c.sender.stop(); } catch { /* ignore */ }
+    try { await this.c.handoffCoordinator?.stop(); } catch { /* ignore */ }
     try { await this.c.mem0Ingestor?.stop(); } catch { /* ignore */ }
     try { this.c.affectionStore.flush(); } catch { /* ignore */ }
     try { this.c.portrayalStore.flush(); } catch { /* ignore */ }

@@ -110,6 +110,7 @@ export class WakeFlow {
     this.anchors = opts.anchorTracker ?? null;
     this.health = opts.health ?? null;
     this.model = opts.modelRouter ?? null;
+    this.handoff = opts.handoffCoordinator ?? null;
     /** 会话级输出互斥（可选注入）：与 ReplyFlow 争同一个 QQ 目标时严格让位 */
     this.outputQueue = opts.sessionSendQueue ?? null;
     /** anchorKey -> { attempts, lastAt, inFlight }：委派转述唤醒的进程内去重/重试状态 */
@@ -200,19 +201,28 @@ export class WakeFlow {
       for (const row of rows) {
         const sessionId = String(row?.id ?? '');
         if (!sessionId) continue;
-        const target = resolveSessionTarget(sessionId, { byId });
-        if (!target) continue; // 不是桥接的会话（例如别的客户端直连 api_server）
-
         const state = this.sessionState.get(sessionId);
         const cursor = this.cursors.getCursor(sessionId);
         const count = Number(row?.message_count) || 0;
+        const lineage = await this._lineage(sessionId, byId);
+        const expired = this._isExpired(lineage.ids);
+        const target = resolveSessionTarget(sessionId, { byId, prefix: this.handoff?.prefix })
+          ?? lineage.ids.map((id) => resolveSessionTarget(id, { prefix: this.handoff?.prefix })).find(Boolean);
+        if (!expired && (!target || lineage.incomplete)) continue; // 未确认归属时不进 QQ
+        if (expired) {
+          if (!state?.expired || cursor?.messageCount !== count) {
+            await this._pollSession({ sessionId, target, count, now, byId, lineage });
+            polled += 1;
+          }
+          continue;
+        }
         // 冷启动保护（缺陷二）：没有游标的会话 = 桥接从没消费过这个目标的
         // transcript（全新部署 / 游标被裁掉 / 文件丢失）。此时绝不能从 0 行开扫，
         // 否则重启前积累的历史转述会被当成新通知整段喷发。以当前最新行号为基线，
         // 并把历史块的稳定去重键一并回填（见 _snapshotSession）。
         if (!cursor && this._coldStartSnapshotEnabled) {
-          await this._snapshotSession({ sessionId, target, count, now });
-          this.sessionState.set(sessionId, { lastPollAt: now, count });
+          await this._snapshotSession({ sessionId, target, count, now, byId, lineage });
+          if (!this.sessionState.get(sessionId)?.expired) this.sessionState.set(sessionId, { lastPollAt: now, count });
           polled += 1;
           continue;
         }
@@ -223,8 +233,8 @@ export class WakeFlow {
         const stale = !state || now - state.lastPollAt >= VERIFY_INTERVAL_MS;
         if (!force && !pending && !changed && !stale) continue;
 
-        const result = await this._pollSession({ sessionId, target, count, now });
-        this.sessionState.set(sessionId, { lastPollAt: now, count });
+        const result = await this._pollSession({ sessionId, target, count, now, byId, lineage });
+        if (!this.sessionState.get(sessionId)?.expired) this.sessionState.set(sessionId, { lastPollAt: now, count });
         polled += 1;
         delivered += result.delivered;
       }
@@ -242,6 +252,56 @@ export class WakeFlow {
     } finally {
       this.polling = false;
     }
+  }
+
+  /** 不在首个可解析 QQ ID 就停止：当前 ID、压缩根、委派父链均需检查。 */
+  async _lineage(sessionId, byId, lookupRoot = false) {
+    const ids = [sessionId];
+    if (!this.handoff) return { ids, incomplete: false };
+    const seen = new Set(ids);
+    let incomplete = false;
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (this.handoff.isExpired(id)) return { ids, incomplete: false };
+      if (i >= 24) return { ids, incomplete: true };
+      let row = byId.get(id);
+      if (!row && (i > 0 || lookupRoot)) {
+        const response = await this.api.fetchSession?.(id);
+        row = response?.data?.session;
+        if (!response?.ok || row?.id !== id) { incomplete = true; continue; }
+        byId.set(id, row);
+      }
+      for (const related of [row?._lineage_root_id, row?.parent_session_id]) {
+        if (typeof related !== 'string' || !related || seen.has(related)) continue;
+        ids.push(related);
+        seen.add(related);
+      }
+    }
+    return { ids, incomplete };
+  }
+
+  async _pageLineage(sessionId, page, byId, lineage) {
+    const actualId = page.data?.session_id || sessionId;
+    if (!this.handoff || actualId === sessionId || this._isExpired(lineage.ids)) return { ...lineage, actualId };
+    const actual = await this._lineage(actualId, byId, true);
+    return { ids: [...new Set([...lineage.ids, ...actual.ids])], incomplete: lineage.incomplete || actual.incomplete, actualId };
+  }
+
+  _isExpired(ids) {
+    return !!this.handoff && ids.some((id) => this.handoff.isExpired(id));
+  }
+
+  _consumeExpired({ sessionId, actualId, messages, count, now }) {
+    const baseline = messages.reduce((max, row) => Math.max(max, Number(row?.id) || 0), 0);
+    for (const id of new Set([sessionId, actualId])) {
+      this.cursors.setCursor(id, baseline, { messageCount: id === sessionId ? count : undefined });
+      this.pendingBlocks.delete(id);
+      this.pendingRechecks.delete(id);
+      this.deferred.delete(id);
+    }
+    if (!this.sessionState.get(sessionId)?.expired) this.log.info('静默封存：忽略旧会话唤醒回执', { sessionId });
+    this.sessionState.set(sessionId, { lastPollAt: now, count, expired: true });
+    return { delivered: 0 };
   }
 
   /**
@@ -263,7 +323,7 @@ export class WakeFlow {
    *
    * @returns {Promise<boolean>} 是否成功建立基线
    */
-  async _snapshotSession({ sessionId, target, count, now }) {
+  async _snapshotSession({ sessionId, target, count, now, byId, lineage }) {
     // 取**最新**一页：基线必须是真正的末行。若用 order=oldest + limit，长 transcript 会
     // 只返回最早的一页，基线偏低，最新一页里的历史块既没被登记、游标又停在前面，
     // 下一跳仍可能把它们当新通知。extractor 内部会按 id 升序处理，与返回顺序无关。
@@ -276,6 +336,12 @@ export class WakeFlow {
       return false;
     }
     const messages = Array.isArray(page.data?.data) ? page.data.data : [];
+    const resolved = await this._pageLineage(sessionId, page, byId, lineage);
+    if (this._isExpired(resolved.ids)) {
+      this._consumeExpired({ sessionId, actualId: resolved.actualId, messages, count, now });
+      return true;
+    }
+    if (resolved.incomplete) return false;
     // maxAgeMs=0：历史块一律视为"已处理"，不按年龄筛。
     // emitOpenBlocks=true：未闭合的块（还没等到模型回复）也要登记稳定键，
     // 否则它的 stableKey 会漏掉，改写重分号后仍可能被当新块重推。
@@ -311,7 +377,7 @@ export class WakeFlow {
   }
 
   /** 读一个会话的 transcript 并投递其中的分体通知 */
-  async _pollSession({ sessionId, target, count, now }) {
+  async _pollSession({ sessionId, target, count, now, byId = new Map(), lineage = { ids: [sessionId], incomplete: false } }) {
     // 取**最新**一页：游标只关心 id > lastRowId 的行，而通知总在 transcript 末尾。
     // 用 order=oldest + limit 读长 transcript 时只会拿到最早的一页，末尾的新通知永远
     // 看不见（会话轮换周期内超过 limit 行就漏推）。extractor 内部按 id 升序处理，
@@ -325,6 +391,11 @@ export class WakeFlow {
       return { delivered: 0 };
     }
     const messages = Array.isArray(page.data?.data) ? page.data.data : [];
+    const resolved = await this._pageLineage(sessionId, page, byId, lineage);
+    const expired = () => this._isExpired(resolved.ids);
+    const consumeExpired = () => this._consumeExpired({ sessionId, actualId: resolved.actualId, messages, count, now });
+    if (expired()) return consumeExpired();
+    if (resolved.incomplete) return { delivered: 0 };
     const cursor = this.cursors.getCursor(sessionId);
     const lastRowId = Number(cursor?.lastRowId) || 0;
 
@@ -362,7 +433,7 @@ export class WakeFlow {
     // 就不能把 pendingBlocks 清掉，否则 message_count 未变时会掉进 60s 复核死区。
     let hasPendingDelegation = false;
     for (const delegation of delegations) {
-      if (this._maybeRelayDelegation(delegation, target, { sessionId, now })) {
+      if (this._maybeRelayDelegation(delegation, target, { sessionId, now, expired, lineage, byId })) {
         hasPendingDelegation = true;
       }
     }
@@ -391,7 +462,11 @@ export class WakeFlow {
         continue;
       }
       try {
-        const result = await this._deliver(delivery, target, { sessionId });
+        const result = await this._deliver(delivery, target, { sessionId, expired });
+        if (expired()) {
+          consumeExpired();
+          return { delivered: delivered + Number(result.queued > 0) };
+        }
         if (result.deferred) {
           // 目标正被主回复流独占：不插队（缺陷一），游标停在这条之前，下一跳再试
           deferred = true;
@@ -474,9 +549,9 @@ export class WakeFlow {
    * 这里只做“叫醒”，不产出任何投递：失败重试由进程内状态兜，超过 maxAttempts 后
    * 交给 extractor 的 fallbackNotice；下一跳若看到模型回复（块已被闭合）就不再唤醒。
    */
-  _maybeRelayDelegation(delegation, target, { sessionId, now }) {
+  _maybeRelayDelegation(delegation, target, { sessionId, now, expired = () => this._isExpired([sessionId]), lineage, byId }) {
     const relay = this.config.wakeDelivery?.delegationRelay ?? {};
-    if (relay.enabled === false || !this.model?.generate) return false;
+    if (expired() || relay.enabled === false || !this.model?.generate) return false;
 
     const key = delegation.stableKey ?? delegation.anchorKey;
     if (this.cursors?.isHandled?.(key)) return false;
@@ -510,6 +585,7 @@ export class WakeFlow {
     });
 
     this.model.generate(modelRequest).then(() => {
+      if (expired()) { this.relayState.delete(key); return; }
       // done：唤醒已成功，不再重复叫（提取器可能连续几跳都把同一个锚点报上来，
       // 例如两条委派完成行前后脚落地时前一条会被反复闭合）
       this.relayState.set(key, { attempts, lastAt: Date.now(), inFlight: false, done: true, sessionId });
@@ -520,7 +596,7 @@ export class WakeFlow {
         rowId: delegation.rowId,
         attempts,
       });
-      this._scheduleSessionRecheck(sessionId, target);
+      this._scheduleSessionRecheck(sessionId, { target, lineage, byId });
     }).catch((err) => {
       this.relayState.set(key, { attempts, lastAt: Date.now(), inFlight: false, sessionId });
       this._noteError(`委派转述唤醒失败 ${sessionId}#${delegation.rowId}: ${err.message}`, now);
@@ -531,9 +607,9 @@ export class WakeFlow {
   /**
    * 委派转述模型返回后直接触发会话重读，不再干等下一个轮询周期。
    */
-  _scheduleSessionRecheck(sessionId, target) {
-    if (!this.enabled || !this.api?.available || !sessionId || !target) return;
-    this.pendingRechecks.set(sessionId, target);
+  _scheduleSessionRecheck(sessionId, pending) {
+    if (!this.enabled || !this.api?.available || !sessionId || !pending?.target) return;
+    this.pendingRechecks.set(sessionId, pending);
     if (this.polling) return;
     this.polling = true;
     this._flushPendingRechecks(Date.now())
@@ -551,13 +627,13 @@ export class WakeFlow {
     while (this.pendingRechecks.size > 0) {
       const entries = Array.from(this.pendingRechecks.entries());
       this.pendingRechecks.clear();
-      for (const [sessionId, target] of entries) {
+      for (const [sessionId, { target, byId, lineage }] of entries) {
         const count =
           this.cursors.getCursor(sessionId)?.messageCount ??
           this.sessionState.get(sessionId)?.count ??
           0;
-        const result = await this._pollSession({ sessionId, target, count, now });
-        this.sessionState.set(sessionId, { lastPollAt: now, count });
+        const result = await this._pollSession({ sessionId, target, count, now, byId, lineage });
+        if (!this.sessionState.get(sessionId)?.expired) this.sessionState.set(sessionId, { lastPollAt: now, count });
         polled += 1;
         delivered += result.delivered;
       }
@@ -600,13 +676,14 @@ export class WakeFlow {
    *
    * @returns {Promise<{queued: number, deferred: boolean}>}
    */
-  async _deliver(delivery, target, { sessionId }) {
+  async _deliver(delivery, target, { sessionId, expired }) {
+    if (expired?.()) return { queued: 0, deferred: false };
     const contractSessionId = `qq:${target.messageType}:${target.id}`;
     const laneKey = sendLaneKey({ type: target.messageType, id: target.id });
     const lease = this.outputQueue ? this.outputQueue.tryAcquire(laneKey, { owner: 'wake' }) : null;
     if (this.outputQueue && !lease) return { queued: 0, deferred: true };
     try {
-      return await this._deliverWithLease(delivery, target, { sessionId, contractSessionId, lease });
+      return await this._deliverWithLease(delivery, target, { sessionId, contractSessionId, lease, expired });
     } finally {
       if (lease) {
         try {
@@ -623,7 +700,7 @@ export class WakeFlow {
   }
 
   /** @returns {Promise<{queued: number, deferred: boolean}>} */
-  async _deliverWithLease(delivery, target, { sessionId, contractSessionId, lease }) {
+  async _deliverWithLease(delivery, target, { sessionId, contractSessionId, lease, expired }) {
     const correlationId = `wake-${delivery.rowId}-${randomUUID().slice(0, 8)}`;
     const inbound = this._syntheticInbound({ target, delivery, contractSessionId });
     const correlation = { correlationId, sessionId: contractSessionId };
@@ -646,6 +723,7 @@ export class WakeFlow {
         signal: null,
       });
       const out = await this.pipeline.run(RESPONSE_NOTICE, ctx);
+      if (expired?.()) return { queued, deferred: false };
       if (out?.cancelled) break;
       const body = String(out?.text ?? '').trim();
       if (!body) continue;

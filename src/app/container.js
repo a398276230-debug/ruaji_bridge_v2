@@ -27,6 +27,8 @@ import { InputStatus } from '../adapters/napcat/input-status.js';
 import { createModelAdapter, ModelRouter } from '../adapters/model/model-router.js';
 import { HermesSessionApi } from '../adapters/hermes/hermes-api.js';
 import { ModelSessionStore } from '../storage/model-session-store.js';
+import { HandoffStore } from '../storage/handoff-store.js';
+import { HandoffCoordinator } from '../orchestration/handoff-coordinator.js';
 import { WakeCursorStore } from '../storage/wake-cursor-store.js';
 import { OpenAiCompatibleAdapter } from '../adapters/model/openai-compatible.js';
 
@@ -212,6 +214,13 @@ export function createContainer(config, overrides = {}) {
   const modelAdapter = overrides.modelAdapter
     ?? createModelAdapter(config, { logger, fetchImpl, sessionStore: modelSessionStore });
   const modelRouter = new ModelRouter({ defaultAdapter: modelAdapter, logger });
+  // 交接是上游会话写入；影子运行或关闭副作用时不启动。
+  const handoffCoordinator = config.handoff?.enabled && config.mode !== 'shadow' && config.reply.sideEffectsEnabled !== false
+    ? new HandoffCoordinator({
+        config, logger, modelRouter, modelSessionStore, sessionStore,
+        store: new HandoffStore({ cacheDir: config.paths.cacheDir, sessionPrefix: config.model.sessionPrefix, logger }),
+      })
+    : null;
 
   // 画像分析可单独指一个更轻量的 endpoint；不填 baseUrl 就继续走主对话模型。
   // 走 ModelRouter 预留的 addRule，按 sessionKey 前缀分流（见 portrayal-worker 的请求构造）。
@@ -324,6 +333,7 @@ export function createContainer(config, overrides = {}) {
     memeMatcher,
     traceCollector,
     sessionSendQueue,
+    handoffCoordinator,
   });
   const decisionFlow = new DecisionFlow({
     fetchImpl,
@@ -411,6 +421,7 @@ export function createContainer(config, overrides = {}) {
     health,
     modelRouter,
     sessionSendQueue,
+    handoffCoordinator,
   });
 
   const container = {
@@ -460,6 +471,7 @@ export function createContainer(config, overrides = {}) {
     inboundFlow,
     fastAck,
     wakeFlow,
+    handoffCoordinator,
     replyAnchorTracker,
     mem0Ingestor,
     shadowRecorder,
