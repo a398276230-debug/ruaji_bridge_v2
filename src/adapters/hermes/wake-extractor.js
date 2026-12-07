@@ -301,17 +301,20 @@ export function extractDetachedDeliveries(messages, opts = {}) {
   let consumed = Number(lastRowId) || 0;
   let open = null;
   let lastRow = null;
+  const routed = new Map();
 
   const flush = (block, { fallbackAllowed }) => {
     const text = block.parts.join('\n').trim();
+    const stableKey = block.relayId ? `routed:${block.relayId}` : stableKeyOf(block.notice);
+    const dedupKey = (body) => block.relayId ? `routed-out:${block.relayId}` : dedupKeyOf(block.notice, body);
     if (text) {
       if (fresh(block.at)) {
         deliveries.push({
           kind: 'wake',
           rowId: block.anchorRowId,
           anchorKey: anchorKeyOf(block.anchorRowId),
-          stableKey: stableKeyOf(block.notice),
-          dedupKey: dedupKeyOf(block.notice, text),
+          stableKey,
+          dedupKey: dedupKey(text),
           text,
           at: block.at,
         });
@@ -330,10 +333,8 @@ export function extractDetachedDeliveries(messages, opts = {}) {
           kind: 'fallback',
           rowId: block.anchorRowId,
           anchorKey: anchorKeyOf(block.anchorRowId),
-          stableKey: stableKeyOf(block.notice),
-          // 兜底提示正文可能对多个进程是同一句通用文案，但 stableKey（proc id）不同，
-          // 所以不会互相顶掉；同一个进程的兜底重复出现才会被去重。
-          dedupKey: dedupKeyOf(block.notice, fallbackText),
+          stableKey,
+          dedupKey: dedupKey(fallbackText),
           text: fallbackText,
           at: block.at,
         });
@@ -348,6 +349,8 @@ export function extractDetachedDeliveries(messages, opts = {}) {
     const at = toEpochMs(row.timestamp);
 
     if (row.role === 'user') {
+      const routedId = row.display_kind === 'routed_notification' ? row.display_metadata?.routed_event_id : null;
+      const relayId = isDetachedAnchorRow(row) && /\(routed-ref:([a-f0-9]{64})\)$/.exec(contentOf(row))?.[1];
       if (open) {
         // 被下一轮用户消息闭合 → 轮次确定已结束。注意这里**不**推进 consumed：
         // 闭合行本身可能又是一条唤醒锚点（两个后台任务前后脚结束），
@@ -358,6 +361,15 @@ export function extractDetachedDeliveries(messages, opts = {}) {
         flush(open, { fallbackAllowed: false });
         if (unrelayed) delegations.push(delegationOf(open.anchorRowId, open.notice, open.at));
         open = null;
+      }
+      if (routedId && /^[a-f0-9]{64}$/.test(routedId) && fresh(at)) {
+        routed.set(routedId, { ...delegationOf(id, contentOf(row), at), stableKey: `routed:${routedId}`, routedId });
+        consumed = id;
+        continue;
+      }
+      if (row.display_kind === 'routed_notification' || (row.display_kind === 'hidden' && row.display_metadata?.routed_event_id)) {
+        consumed = id;
+        continue;
       }
       if (isDelegationRow(row)) {
         const text = contentOf(row).trim();
@@ -371,7 +383,9 @@ export function extractDetachedDeliveries(messages, opts = {}) {
         continue;
       }
       if (isDetachedAnchorRow(row)) {
-        open = { anchorRowId: id, notice: contentOf(row), parts: [], at, kind: 'notice' };
+        const source = relayId && routed.get(relayId);
+        if (source) routed.delete(relayId);
+        open = { anchorRowId: id, notice: contentOf(row), parts: [], at: source?.at ?? at, kind: 'notice', relayId };
         continue;
       }
       open = null;
@@ -421,5 +435,6 @@ export function extractDetachedDeliveries(messages, opts = {}) {
     }
   }
 
+  delegations.push(...routed.values());
   return { deliveries, delegations, nextRowId: consumed, openBlock };
 }

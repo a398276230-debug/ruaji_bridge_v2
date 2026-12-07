@@ -214,11 +214,18 @@ export function createContainer(config, overrides = {}) {
   const modelAdapter = overrides.modelAdapter
     ?? createModelAdapter(config, { logger, fetchImpl, sessionStore: modelSessionStore });
   const modelRouter = new ModelRouter({ defaultAdapter: modelAdapter, logger });
+  const hermesApi = overrides.hermesApi ?? new HermesSessionApi({
+    baseUrl: config.model.baseUrl,
+    apiKey: config.secrets.modelApiKey,
+    timeoutMs: config.wakeDelivery?.requestTimeoutMs,
+    logger,
+    fetchImpl,
+  });
   // 交接是上游会话写入；影子运行或关闭副作用时不启动。
   // 即使 handoff 当前关闭也保留实例，面板开启时才能无需重启补启巡检。
   const handoffCoordinator = config.mode !== 'shadow' && config.reply.sideEffectsEnabled !== false
     ? new HandoffCoordinator({
-        config, logger, modelRouter, modelSessionStore, sessionStore,
+        config, logger, modelRouter, modelSessionStore, sessionStore, hermesApi,
         store: new HandoffStore({ cacheDir: config.paths.cacheDir, sessionPrefix: config.model.sessionPrefix, logger }),
       })
     : null;
@@ -393,15 +400,6 @@ export function createContainer(config, overrides = {}) {
     logger,
   });
 
-  // 异步唤醒回推：后台任务跑完 → Hermes 自投递唤醒轮 → 这里轮询 transcript 取回 → QQ。
-  // 只读 Hermes 管理 API，不新开端口、不引入新的入站面；未启用时不跑定时器。
-  const hermesApi = overrides.hermesApi ?? new HermesSessionApi({
-    baseUrl: config.model.baseUrl,
-    apiKey: config.secrets.modelApiKey,
-    timeoutMs: config.wakeDelivery?.requestTimeoutMs,
-    logger,
-    fetchImpl,
-  });
   // 异步完成通知的引用锚点：把"派发那条消息"的真实 message_id 记在 wakeCursorStore 里，
   // wake-flow 投递完成通知时引用它。常驻订阅 message.sent（与面板无关，无开关）。
   const replyAnchorTracker = new ReplyAnchorTracker({

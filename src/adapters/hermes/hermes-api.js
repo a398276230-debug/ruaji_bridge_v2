@@ -42,7 +42,11 @@ export class HermesSessionApi {
    * 不该把异常抛到调用栈上。
    * @returns {Promise<{ok: boolean, status?: number, data?: any, error?: string}>}
    */
-  async _get(pathname, { query, timeoutMs } = {}) {
+  async _get(pathname, opts = {}) {
+    return this._request(pathname, opts);
+  }
+
+  async _request(pathname, { query, timeoutMs, body, signal } = {}) {
     if (!this.available) return { ok: false, error: 'Hermes 管理 API 未配置' };
     let url;
     try {
@@ -55,11 +59,14 @@ export class HermesSessionApi {
     }
     const headers = {};
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
+    const timeout = AbortSignal.timeout(timeoutMs ?? this.timeoutMs);
+    if (body) headers['Content-Type'] = 'application/json';
 
     try {
       const res = await this.fetchImpl(url.toString(), {
         headers,
-        signal: AbortSignal.timeout(timeoutMs ?? this.timeoutMs),
+        ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       if (!res.ok) {
         const text = await res.text().catch(() => '');
@@ -78,6 +85,18 @@ export class HermesSessionApi {
   /** GET /api/sessions —— 列出持久化会话 */
   listSessions({ source = 'api_server', limit = 200 } = {}) {
     return this._get('/api/sessions', { query: { source, limit } });
+  }
+
+  registerNotificationRoute(sessionId, expiresAt, signal) {
+    return this._request(`/api/sessions/${encodeURIComponent(sessionId)}/notification-route`, {
+      body: { expires_at: expiresAt / 1000 }, signal,
+    });
+  }
+
+  importRoutedNotifications(sessionId, signal, { activate = false } = {}) {
+    return this._request(`/api/sessions/${encodeURIComponent(sessionId)}/notification-route`, {
+      body: activate ? { activate: true } : { import: true }, signal,
+    });
   }
 
   fetchSession(sessionId) {

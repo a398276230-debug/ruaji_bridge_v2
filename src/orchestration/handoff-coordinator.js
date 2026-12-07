@@ -19,13 +19,16 @@ function handoffContext(content) {
 }
 
 export class HandoffCoordinator {
-  constructor({ config, modelRouter, modelSessionStore, store, sessionStore, logger,
+  constructor({ config, modelRouter, modelSessionStore, store, sessionStore, logger, hermesApi,
     now = Date.now, timers = { setInterval, clearInterval } }) {
     this.config = config;
     this.model = modelRouter;
     this.sessions = modelSessionStore;
     this.conversations = sessionStore;
     this.store = store;
+    this.api = hermesApi;
+    this.registered = new Map();
+    this.routeWarningAt = -Infinity;
     this.log = logger?.child({ component: 'handoff' }) ?? console;
     this.now = now;
     this.timers = timers;
@@ -39,6 +42,11 @@ export class HandoffCoordinator {
   }
 
   get prefix() { return this.store.prefix; }
+
+  isReplyBusy(target) {
+    const key = `${target.messageType}_${target.id}`;
+    return this.conversations?.isBusy(key) || this.delivering.has(key);
+  }
   get mode() { return HANDOFF_MODES[this.config.handoff.deliverMode]; }
 
   _clock(now) {
@@ -90,6 +98,18 @@ export class HandoffCoordinator {
     }
     const prepareWindow = now >= prepareAt && tag === closingTag;
     const snapshot = [...this.sessions.entries()];
+    const keep = new Set(snapshot.map(([, entry]) => entry.sessionId));
+    for (const id of this.registered.keys()) if (!keep.has(id)) this.registered.delete(id);
+    await this._each(snapshot, signal, async ([key, entry]) => {
+      const scope = parseHandoffKey(key);
+      if (!scope || !matchesHandoffSession(entry.sessionId, scope, entry.tag, this.prefix)) return;
+      const expired = this.isExpired(entry.sessionId, now);
+      await this._register(entry.sessionId, expired ? 0 : this._periodEnd(entry.tag), signal);
+      if (!expired && entry.tag === tag && this.sessions.get(key)?.sessionId === entry.sessionId
+        && !this.isReplyBusy({ messageType: scope.chatType, id: scope.targetId })) {
+        await this._import(entry.sessionId, signal);
+      }
+    });
     if (prepareWindow) {
       await this._each(snapshot, signal, ([sessionKey, entry]) => {
         const scope = parseHandoffKey(sessionKey);
@@ -132,10 +152,29 @@ export class HandoffCoordinator {
       content: '', expired: false, prepareAttempted: false, deliveredSessionId: null, deliveredAt: null };
   }
 
-  _expire(scope, tag, id, now) {
+  _periodEnd(tag) {
     const day = Date.parse(`${tag.slice(0, 4)}-${tag.slice(4, 6)}-${tag.slice(6, 8)}T00:00:00Z`);
-    const periodEnd = day - HANDOFF_UTC8_MS + Number(this.config.model.sessionCutoffHour ?? 7) * 3600000
+    return day - HANDOFF_UTC8_MS + Number(this.config.model.sessionCutoffHour ?? 7) * 3600000
       + (Number(tag.slice(9)) || 1) * HANDOFF_DAY_MS / Number(this.config.model.sessionRotationsPerDay ?? 1);
+  }
+
+  async _register(id, deadline, signal) {
+    if (!this.api?.registerNotificationRoute || signal?.aborted || (this.registered.get(id) ?? Infinity) <= deadline) return;
+    const result = await this.api.registerNotificationRoute(id, deadline, signal);
+    if (result.ok) this.registered.set(id, deadline);
+    else if (!signal?.aborted && this.now() - this.routeWarningAt >= 60000) {
+      this.routeWarningAt = this.now();
+      this.log.warn('Hermes 未确认会话回执路由；待下轮重试', { status: result.status });
+    }
+  }
+
+  async _import(id, signal, activate = false) {
+    if (!this.registered.has(id) || !this.api?.importRoutedNotifications || signal?.aborted) return;
+    await this.api.importRoutedNotifications(id, signal, { activate });
+  }
+
+  _expire(scope, tag, id, now) {
+    const periodEnd = this._periodEnd(tag);
     // 旧映射可长期留库；清理后不允许它每天重新创建刚删掉的封存记录。
     if (periodEnd < now - this.config.handoff.retainDays * HANDOFF_DAY_MS) return;
     const previous = this.store.read(scope, tag);
@@ -165,7 +204,9 @@ export class HandoffCoordinator {
     ], signal)).then((response) => {
       const content = response.rawText?.trim().slice(0, MAX_HANDOFF_CHARS);
       if (!content) throw new Error('empty handoff');
-      this.store.write(scope, entry.tag, { ...record, content, expired: true });
+      if (this.store.write(scope, entry.tag, { ...record, content, expired: true })) {
+        return this._register(entry.sessionId, 0, signal);
+      }
     }).catch((err) => {
       this.log.warn('旧会话交接生成未完成；本周期不重发，分界时仍封存', { sessionId: entry.sessionId, kind: err?.name });
     }).finally(() => this.preparing.delete(scope.sessionKey));
@@ -199,10 +240,17 @@ export class HandoffCoordinator {
     if (!record || signal.aborted) return;
     const id = this.model.getSessionId(scope.sessionKey, clock.now);
     if (!matchesHandoffSession(id, scope, clock.tag, this.prefix) || !this._claim(scope, record, id)) return;
-    const job = Promise.resolve().then(() => this._silent(scope, id, 'deliver', [
-      { role: 'system', content: `${NO_OUTBOUND} 仅在本会话保留以下背景资料，不转述，回复“已接收”即可。` },
-      { role: 'user', content: handoffContext(record.content) },
-    ], signal)).then(() => this._confirm(scope, record.oldTag, id)).catch((err) => {
+    const job = Promise.resolve().then(async () => {
+      await this._register(record.oldSessionId, 0, signal);
+      await this._register(id, this._periodEnd(clock.tag), signal);
+      return this._silent(scope, id, 'deliver', [
+        { role: 'system', content: `${NO_OUTBOUND} 仅在本会话保留以下背景资料，不转述，回复“已接收”即可。` },
+        { role: 'user', content: handoffContext(record.content) },
+      ], signal);
+    }).then(async () => {
+      this._confirm(scope, record.oldTag, id);
+      await this._import(id, signal);
+    }).catch((err) => {
       this.log.warn('新会话静默投递未获确认；不重放已占位的交接', { sessionId: id, kind: err?.name });
     }).finally(() => this.delivering.delete(scope.sessionKey));
     this.delivering.set(scope.sessionKey, job);
@@ -224,13 +272,20 @@ export class HandoffCoordinator {
     if (signal?.aborted || this.controller.signal.aborted) return null;
     const clock = this._clock(this.now());
     const previous = this.sessions.get(scope.sessionKey);
-    if (previous && matchesHandoffSession(previous.sessionId, scope, previous.tag, this.prefix)
-      && compareHandoffTags(previous.tag, clock.tag) < 0) this._expire(scope, previous.tag, previous.sessionId, clock.now);
+    const retired = previous && matchesHandoffSession(previous.sessionId, scope, previous.tag, this.prefix)
+      && compareHandoffTags(previous.tag, clock.tag) < 0 ? previous : null;
+    if (retired) this._expire(scope, retired.tag, retired.sessionId, clock.now);
     const record = this._pending(scope, clock);
     const id = this.model.getSessionId(scope.sessionKey, clock.now);
     if (!matchesHandoffSession(id, scope, clock.tag, this.prefix)) return null;
+    // 先同步占位，防止 await 登记期间主动投递抢占正常首轮。
+    const claimed = record && this._claim(scope, record, id);
+    if (retired) await this._register(retired.sessionId, 0, signal);
+    if (record) await this._register(record.oldSessionId, 0, signal);
+    await this._register(id, this._periodEnd(clock.tag), signal);
+    await this._import(id, signal, true);
     // 主动模式遇到定时器未赶上、或首轮早于自定义投递分钟时，直接用该真实首轮兜底。
-    if (!record || !this._claim(scope, record, id)) return { sessionOverrideId: id };
+    if (!claimed) return { sessionOverrideId: id };
     return { sessionOverrideId: id, contextPrefix: handoffContext(record.content), systemRule: HANDOFF_CONTEXT_RULE,
       confirm: () => this._confirm(scope, record.oldTag, id) };
   }

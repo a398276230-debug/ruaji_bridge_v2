@@ -39,8 +39,15 @@ function fixture(t, { mode = 'immediate', rootDir = directory(t), seed = true, f
   } });
   const requests = [];
   const outbound = [];
-  const ref = { now: before, onModel: null };
+  const ref = { now: before, onModel: null, routes: [] };
   const c = createContainer(config, { logger, fetchImpl: async (url, init) => {
+    const route = /\/api\/sessions\/([^/]+)\/notification-route$/.exec(url);
+    if (route) {
+      assert.equal(init.method, 'POST');
+      const body = JSON.parse(init.body);
+      ref.routes.push({ id: decodeURIComponent(route[1]), body });
+      return Response.json('expires_at' in body ? { registered: true } : { imported: 0 });
+    }
     assert.match(url, /\/v1\/chat\/completions$/); // 无真实请求或服务监听
     const id = init.headers['X-Hermes-Session-Id'];
     const body = JSON.parse(init.body);
@@ -77,12 +84,14 @@ test('UTC+8 精确分界，隔离持久交接，07:00 主动静默投递且跨�
   f.c.modelSessionStore.set('group_456', { tag: oldTag, sessionId: oldPrivate });
   await f.tick(before);
   assert.equal(f.requests.length, 0);
+  assert.ok(f.ref.routes.some(({ id, body }) => id === oldGroup && body.expires_at === cutoff / 1000));
   await f.tick(prepare);
   assert.deepEqual(f.requests.map((r) => r.id).sort(), [oldGroup, oldPrivate]);
   assert.ok(f.requests.every((r) => r.body.stream === false && !r.body.hermes_wake_turn && text(r).includes('不再回应')));
   assert.equal(f.store.read(group, oldTag).content, `专属交接 ${oldGroup}`);
   assert.equal(f.store.read(privateChat, oldTag).content, `专属交接 ${oldPrivate}`);
   assert.equal(f.coordinator.isExpired(oldGroup), true);
+  assert.ok(f.ref.routes.some(({ id, body }) => id === oldGroup && body.expires_at === 0));
   assert.equal(f.coordinator.isExpired('qq_group_123_20261205'), true);
   assert.ok(fs.existsSync(path.join(f.store.dir, 'group', '123', `${oldTag}.json`)));
   assert.ok(fs.existsSync(path.join(f.store.dir, 'private', '123', `${oldTag}.json`)));
@@ -140,10 +149,13 @@ test('first_message：不建冷群；真实首轮只给本目标注入一次，Q
   await f.tick(cutoff);
   assert.equal(f.requests.length, 2);
   assert.equal(f.c.modelSessionStore.get(privateChat.sessionKey).sessionId, oldPrivate);
+  assert.ok(!f.ref.routes.some(({ id }) => id === newGroup || id === newPrivate));
   assert.equal(await f.coordinator.beforeReply({ platform: 'qq', messageType: 'private', userId: '123',
     executionKey: group.sessionKey, sessionId: 'qq:private:123' }), null);
   await f.reply('group', '123');
   assert.equal(f.requests[2].id, newGroup);
+  assert.ok(f.ref.routes.some(({ id, body }) => id === newGroup && body.activate));
+  assert.ok(!f.ref.routes.some(({ id }) => id === newPrivate));
   assert.ok(text(f.requests[2]).includes(oldGroup));
   assert.ok(!text(f.requests[2]).includes(oldPrivate));
   assert.ok(text(f.requests[2]).includes('用户真实提问'));
@@ -218,16 +230,16 @@ test('可配分界 UTC+8 跨午夜；多轮转只取末轮到次日首轮，失�
   assert.equal(f.requests.length, 2);
 });
 
-function wakeFixture(f, { sessions, pages, parents = new Map(), pipeline } = {}) {
+function wakeFixture(f, { sessions, pages, parents = new Map(), pipeline, coldStartSnapshot = false, onRelay } = {}) {
   const counts = { reads: [], metadata: [], relays: [], out: [] };
   const cursors = new WakeCursorStore({ cacheDir: f.config.paths.cacheDir, now: () => f.ref.now, logger });
   const flow = new WakeFlow({
-    config: { ...f.config, wakeDelivery: { enabled: true, coldStartSnapshot: false, maxAgeMs: 1800000,
+    config: { ...f.config, wakeDelivery: { enabled: true, coldStartSnapshot, maxAgeMs: 1800000,
       fallbackAfterMs: 600000, delegationRelay: { graceMs: 0 } } },
     logger, cursorStore: cursors, handoffCoordinator: f.coordinator,
     pipeline: pipeline ?? { run: async (_hook, ctx) => ctx },
     sender: { enqueue: (x) => counts.out.push(x) },
-    modelRouter: { generate: async (r) => { counts.relays.push(r); } },
+    modelRouter: { generate: async (r) => { counts.relays.push(r); await onRelay?.(r); } },
     hermesApi: { available: true, listSessions: async () => ({ ok: true, data: { data: sessions } }),
       fetchSession: async (id) => { counts.metadata.push(id); return { ok: parents.has(id), data: { session: parents.get(id) } }; },
       fetchMessages: async (id) => { counts.reads.push(id); return { ok: true, data: pages.get(id) }; } },
@@ -291,6 +303,50 @@ test('封存发生在中间件 await 期间时跳过入队；同目标新周期�
   await w.flow.pollOnce({ now: cutoff, force: true });
   assert.equal(w.counts.out.length, 1);
   assert.equal(w.counts.out[0].metadata.noticeSessionId, newGroup);
+});
+
+test('当前群会话若返回同号私聊 transcript，不转述也不投递', async (t) => {
+  const f = fixture(t);
+  f.ref.now = cutoff + 1;
+  const w = wakeFixture(f, { sessions: [{ id: newGroup, message_count: 4 }],
+    pages: new Map([[newGroup, page(newPrivate, cutoff)]]),
+    parents: new Map([[newPrivate, { id: newPrivate }]]) });
+  await w.flow.pollOnce({ now: f.ref.now });
+  assert.deepEqual(w.counts.relays, []);
+  assert.deepEqual(w.counts.out, []);
+  assert.equal(w.cursors.getCursor(newGroup), null);
+});
+
+test('新会话冷启动保留未转述搬运回执；只回推新模型结论，重启后不重放', async (t) => {
+  const f = fixture(t, { mode: 'first_message' });
+  f.ref.now = cutoff + 60000;
+  const routedId = 'a'.repeat(64);
+  const rows = [{ id: newGroup, message_count: 2 }];
+  const body = { session_id: newGroup, data: [{ id: 20, role: 'user', timestamp: f.ref.now,
+    display_kind: 'routed_notification', display_metadata: { routed_event_id: routedId },
+    content: '[IMPORTANT: proc_late 私有的完整 pi-run 回执]' },
+  { id: 21, role: 'user', timestamp: f.ref.now, content: '一条正常消息' }] };
+  const pages = new Map([[newGroup, body]]);
+  const w = wakeFixture(f, { sessions: rows, pages, coldStartSnapshot: true, onRelay: (request) => {
+    assert.equal(request.sessionOverrideId, newGroup);
+    assert.equal(request.generation.hermes_notification_relay, true);
+    assert.ok(!request.messages[0].content.includes('私有的完整'));
+    body.data.push({ id: 22, role: 'user', timestamp: f.ref.now, display_kind: 'internal_notification', content: request.messages[0].content },
+      { id: 23, role: 'assistant', timestamp: f.ref.now, content: '后台任务已完成。' },
+      { id: 24, role: 'user', timestamp: f.ref.now, content: '下一轮' });
+    rows[0].message_count = 5;
+  } });
+  await w.flow.pollOnce({ now: f.ref.now });
+  assert.equal(w.cursors.getCursor(newGroup).lastRowId, 19);
+  await w.flow.pollOnce({ now: f.ref.now });
+  await new Promise(setImmediate); // 转述完成后异步启动的即时重读
+  await w.flow.pollOnce({ now: f.ref.now, force: true });
+  assert.equal(w.counts.relays.length, 1);
+  assert.deepEqual(w.counts.out.map((o) => o.text), ['后台任务已完成。']);
+  const restarted = wakeFixture(f, { sessions: rows, pages });
+  await restarted.flow.pollOnce({ now: f.ref.now, force: true });
+  assert.deepEqual(restarted.counts.relays, []);
+  assert.deepEqual(restarted.counts.out, []);
 });
 
 test('lifecycle 启停清理定时器并取消在途交接，不监听真实端口', async (t) => {
