@@ -355,6 +355,7 @@ export function createContainer(config, overrides = {}) {
   });
   const commandFlow = new CommandFlow({
     modelRouter,
+    hermesApi,
     affectionStore,
     portrayalStore,
     portrayalWorker,

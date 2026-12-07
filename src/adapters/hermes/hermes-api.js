@@ -46,7 +46,7 @@ export class HermesSessionApi {
     return this._request(pathname, opts);
   }
 
-  async _request(pathname, { query, timeoutMs, body, signal } = {}) {
+  async _request(pathname, { query, timeoutMs, body, signal, method = body ? 'POST' : 'GET' } = {}) {
     if (!this.available) return { ok: false, error: 'Hermes 管理 API 未配置' };
     let url;
     try {
@@ -65,12 +65,15 @@ export class HermesSessionApi {
     try {
       const res = await this.fetchImpl(url.toString(), {
         headers,
-        ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+        ...(method !== 'GET' ? { method } : {}),
+        ...(body ? { body: JSON.stringify(body) } : {}),
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       if (!res.ok) {
         const text = await res.text().catch(() => '');
-        return { ok: false, status: res.status, error: `HTTP ${res.status}: ${String(text).slice(0, 200)}` };
+        let code;
+        try { code = JSON.parse(text)?.error?.code; } catch { /* 非 Hermes JSON 错误 */ }
+        return { ok: false, status: res.status, code, error: `HTTP ${res.status}: ${String(text).slice(0, 200)}` };
       }
       return { ok: true, status: res.status, data: await res.json() };
     } catch (err) {
@@ -97,6 +100,26 @@ export class HermesSessionApi {
     return this._request(`/api/sessions/${encodeURIComponent(sessionId)}/notification-route`, {
       body: activate ? { activate: true } : { import: true }, signal,
     });
+  }
+
+  fetchModelOptions() {
+    return this._get('/api/model/options', { timeoutMs: 25000 });
+  }
+
+  setGlobalModel(payload) {
+    return this._request('/api/model/default', { body: payload, timeoutMs: 35000 });
+  }
+
+  fetchSessionModel(sessionId) {
+    return this._get(`/api/sessions/${encodeURIComponent(sessionId)}/model`);
+  }
+
+  setSessionModel(sessionId, payload) {
+    return this._request(`/api/sessions/${encodeURIComponent(sessionId)}/model`, { body: payload, timeoutMs: 35000 });
+  }
+
+  clearSessionModel(sessionId) {
+    return this._request(`/api/sessions/${encodeURIComponent(sessionId)}/model`, { method: 'DELETE' });
   }
 
   fetchSession(sessionId) {

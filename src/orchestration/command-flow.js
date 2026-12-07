@@ -6,11 +6,7 @@
  * 命令、别名、默认权限统一登记在 core/command-registry.js。
  * 管理员逐命令显式授权；敏感命令只对主人开放。
  *
- * 明确不迁移：
- *   /model 的 python scripts/switch_model.py 子进程调用。它是旧 Bridge 直接
- *   exec 工作区脚本的遗留（bridge.js:1614-1659），属于"无明确调用来源的旧兼容
- *   分支 + 散落的固定路径"。v2 保留命令入口与权限判定，实际动作留给外部工具，
- *   命令返回一句明确的提示而不是静默失败。
+ * /model 通过受鉴权的 Hermes API 管理会话锁及 profile 默认模型，不运行本地脚本。
  *
  * 命令文本一律取自 textOnly（剔除全部 CQ 码），并剥掉开头的名字呼唤——
  * 用 content 会因为 @ 被转成 " @瑞姬 " 而导致 "@瑞姬 /new" 命中不了。
@@ -74,6 +70,40 @@ export function isCommandTargetedAtBot(inbound) {
   return inbound?.flags?.isAtOthers !== true;
 }
 
+const MODEL_USAGE = '/model <模型> [--provider <供应商>] [--reasoning <级别>] [--global]；/model --reset 恢复全局默认。';
+
+function parseModelCommand(cmd) {
+  const tokens = cmd.replace(/^\/{1,3}model\s*/i, '').trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length || (tokens.length === 1 && ['list', '列表', 'current', '当前'].includes(tokens[0]))) return { action: 'show' };
+  if (tokens.length === 1 && ['--reset', '--default', 'reset'].includes(tokens[0])) return { action: 'reset' };
+  const payload = {};
+  let global = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!token.startsWith('-')) {
+      if (payload.model) throw new Error('只能指定一个模型。');
+      payload.model = token;
+      continue;
+    }
+    const at = token.indexOf('=');
+    const flag = at < 0 ? token : token.slice(0, at);
+    if (at < 0 && ['--global', '-g'].includes(flag) && !global) { global = true; continue; }
+    const provider = ['--provider', '-p'].includes(flag);
+    const reasoning = ['--reasoning', '--effort'].includes(flag);
+    if (!provider && !reasoning) throw new Error(`未知或重复参数：${flag}`);
+    const value = at < 0 ? tokens[++i] : token.slice(at + 1);
+    if (!value || value.startsWith('-')) throw new Error(`${flag} 缺少参数。`);
+    if (provider && !payload.provider) payload.provider = value;
+    else if (reasoning && !payload.model_options) {
+      const effort = value.toLowerCase();
+      if (!['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort)) throw new Error('无效 reasoning 级别。');
+      payload.model_options = { reasoning_effort: effort };
+    } else throw new Error(`重复参数：${flag}`);
+  }
+  if (!payload.model) throw new Error('请指定模型。');
+  return { action: global ? 'global' : 'set', payload };
+}
+
 export class CommandFlow {
   /**
    * @param {object} opts
@@ -88,6 +118,7 @@ export class CommandFlow {
    */
   constructor(opts = {}) {
     this.models = opts.modelRouter;
+    this.hermesApi = opts.hermesApi;
     this.affection = opts.affectionStore;
     this.portrayal = opts.portrayalStore ?? null;
     this.portrayalWorker = opts.portrayalWorker ?? null;
@@ -347,21 +378,41 @@ export class CommandFlow {
     }
   }
 
-  _modelCommand(inbound, cmd) {
-    const arg = cmd.replace(/^\/{1,3}model\s*/, '').trim();
-    if (!arg || arg === 'list' || arg === '列表' || arg === 'current' || arg === '当前') {
-      return this._reply(
-        inbound,
-        '模型切换已移出桥接层。v2 只负责调用 model.baseUrl 指定的模型，' +
-          '要换模型请改 bridge.config.json 的 model 段或用外部工具。',
-        '/model',
-      );
+  async _modelCommand(inbound, cmd) {
+    const reply = (text) => this._reply(inbound, text, '/model');
+    let args;
+    try { args = parseModelCommand(cmd); }
+    catch (err) { return reply(`${err.message}\n${MODEL_USAGE}`); }
+    const api = this.hermesApi;
+    if (!api?.available) return reply('Hermes 模型管理 API 未配置。');
+    // 使用与正常回复相同的模型适配器会话 ID（含每日轮转和 /new 分支）。
+    const sid = args.action === 'global' ? null : this.models?.getSessionId(inbound.executionKey);
+    const format = ({ model, provider } = {}) => `${model || '未配置模型'}${provider ? `（${provider}）` : ''}`;
+    // 不把上游错误体原样发往 QQ；其中可能含 URL、配置路径或供应商响应。
+    const failed = (r) => reply(r.status === 404 && r.code === 'session_not_found'
+      ? '当前会话尚未在 Hermes 建立，请先正常对话一轮再重试。'
+      : `Hermes 模型操作失败${r.status ? `（HTTP ${r.status}）` : ''}：${({
+        400: '参数无效，请核对模型、供应商或推理级别。', 401: 'API 密钥无效。', 403: 'API 未授权。',
+        404: '当前 Hermes 版本未提供该接口。', 409: '会话模型锁不可用。', 422: '无法解析模型或供应商，请检查该 profile 的配置。',
+        504: '供应商发现超时，默认未修改。',
+      })[r.status] ?? '服务错误、连接失败或超时，请查询当前状态后重试。'}`);
+    if (args.action === 'show') {
+      const [catalog, session] = await Promise.all([api.fetchModelOptions(), sid ? api.fetchSessionModel(sid) : null]);
+      if (!catalog.ok) return failed(catalog);
+      const choices = (catalog.data.providers ?? []).flatMap((row) => (row.models ?? []).slice(0, 2)
+        .filter((id) => typeof id === 'string').map((id) => `${row.slug}:${id}`)).slice(0, 8);
+      const runtime = session?.data?.runtime;
+      const state = runtime ? `${format(runtime)}（${runtime.model_lock === 'confirmed' ? '会话锁定' : runtime.route_source === 'global' ? '跟随全局' : '会话覆盖'}）`
+        : (session?.status === 404 || !sid ? '尚未建立，首轮跟随全局' : '未能查询');
+      return reply(`当前会话：${state}\n全局默认：${format(catalog.data)}${choices.length ? `\n可选示例：${choices.join('、')}` : ''}\n${MODEL_USAGE}`);
     }
-    return this._reply(
-      inbound,
-      `v2 不再直接执行模型切换脚本。请求的目标: ${arg}。改配置后重启 v2 生效。`,
-      '/model',
-    );
+    if (args.action !== 'global' && !sid) return reply('当前模型适配器不支持 Hermes 会话模型锁。');
+    const result = args.action === 'global' ? await api.setGlobalModel(args.payload)
+      : args.action === 'reset' ? await api.clearSessionModel(sid) : await api.setSessionModel(sid, args.payload);
+    if (!result.ok) return failed(result);
+    if (args.action === 'global') return reply(`当前 Hermes profile 全局默认已更新为 ${format(result.data)}。下一轮生效；已有会话锁不变。`);
+    if (args.action === 'reset') return reply('当前会话模型锁已清除；下一轮跟随全局默认。');
+    return reply(`当前会话已锁定为 ${format(result.data.runtime)}，下一轮生效。`);
   }
 
   /**
