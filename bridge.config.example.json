@@ -223,7 +223,7 @@
 
   "pipelines": {
     "response.transform": ["favour-tags", "affection", "media-extract", "meme", "strip-markdown", "typing-delay"],
-    "response.notice": ["strip-markdown", "typing-delay"]
+    "response.notice": ["favour-tags", "media-extract", "strip-markdown", "typing-delay"]
   },
 
   "plugins": [

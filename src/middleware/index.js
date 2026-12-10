@@ -77,6 +77,7 @@ export function buildMiddlewarePipeline(deps) {
   // 不跑 affection/meme/result-decorate，防无 inbound 轮次写脏好感度或错误调用宿主修饰。
   const noticeOrder = config.pipelines?.[RESPONSE_NOTICE] ?? [
     'favour-tags',
+    'media-extract',
     'strip-markdown',
     'typing-delay',
   ];

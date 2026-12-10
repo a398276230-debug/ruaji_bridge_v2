@@ -755,7 +755,10 @@ export class WakeFlow {
       const out = await this.pipeline.run(RESPONSE_NOTICE, ctx);
       if (expired?.()) return { queued, deferred: false };
       if (out?.cancelled) break;
-      const body = String(out?.text ?? '').trim();
+      const body = [out?.text, ...(out?.attachments ?? [])]
+        .filter((part) => part && String(part).trim())
+        .join('\n')
+        .trim();
       if (!body) continue;
 
       // 只有第一条真正入队的通知分段引用派发消息：引用气泡是「这段结果回应的是那件事」

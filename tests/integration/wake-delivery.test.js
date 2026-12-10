@@ -32,14 +32,14 @@ function sessionRow(id, { messageCount = 0, parent = null } = {}) {
   return { id, source: 'api_server', message_count: messageCount, parent_session_id: parent, archived: false };
 }
 
-function messages({ sessionId, withReply = true }) {
+function messages({ sessionId, withReply = true, reply = '**测试**跑完了，全绿。' }) {
   const rows = [
     { id: 1, role: 'user', content: '<FavourContext>\n用户:3054039169', timestamp: sec(-60000) },
     { id: 2, role: 'assistant', content: '在的', timestamp: sec(-59000) },
     { id: 3, role: 'user', content: notice(), display_kind: null, timestamp: sec(-30000) },
   ];
   if (withReply) {
-    rows.push({ id: 4, role: 'assistant', content: '**测试**跑完了，全绿。', timestamp: sec(-29000) });
+    rows.push({ id: 4, role: 'assistant', content: reply, timestamp: sec(-29000) });
   }
   return rows.map((row) => ({ ...row, session_id: sessionId }));
 }
@@ -113,6 +113,55 @@ test('后台任务完成 → 桥接取回唤醒回复并推给群聊（只推一
     const after = container.fetchStub.callsTo(`/api/sessions/${GROUP_SESSION}/messages`).length;
     assert.equal(after, before, 'message_count 未变就不该重复读 transcript');
     assert.equal(container.sender.dryRunLog.length, 1, '不得复读');
+  } finally {
+    container.cleanup();
+  }
+});
+
+test('wake response.notice：纯 MEDIA 回复仍投递 CQ 图片且不残留 MEDIA 标记', async () => {
+  const container = buildTestContainer({
+    configOverrides: { wakeDelivery: { enabled: true, maxAgeMs: 1800000 } },
+    routes: routesFor({
+      sessions: [sessionRow(GROUP_SESSION, { messageCount: 4 })],
+      byId: { [GROUP_SESSION]: messages({ sessionId: GROUP_SESSION, reply: 'MEDIA:F:/out/preview_1280.png' }) },
+    }),
+  });
+  seedRunningCursor(container, GROUP_SESSION, 2, 2);
+  container.wakeCursorStore.setAnchor('qq:group:777', { messageId: '12345', turnId: 'dispatch-turn' });
+  try {
+    await pollTwice(container);
+    assert.equal(container.sender.dryRunLog.length, 1);
+    const body = sentText(container);
+    assert.equal(body, '[CQ:reply,id=12345][CQ:image,file=file:///F:/out/preview_1280.png]');
+    assert.equal(container.wakeCursorStore.getAnchor('qq:group:777'), null, '投递后应消费原有引用锚点');
+    assert.equal(body.includes('MEDIA:'), false);
+  } finally {
+    container.cleanup();
+  }
+});
+
+test('wake response.notice：文字 + MEDIA 保留文字与 CQ 图片，并继续使用通知专用管线', async () => {
+  const container = buildTestContainer({
+    configOverrides: { wakeDelivery: { enabled: true, maxAgeMs: 1800000 } },
+    routes: routesFor({
+      sessions: [sessionRow(GROUP_SESSION, { messageCount: 4 })],
+      byId: { [GROUP_SESSION]: messages({ sessionId: GROUP_SESSION, reply: '**画好了** MEDIA:F:/out/preview_1280.png' }) },
+    }),
+  });
+  seedRunningCursor(container, GROUP_SESSION, 2, 2);
+  try {
+    await pollTwice(container);
+    assert.equal(container.sender.dryRunLog.length, 1);
+    const body = sentText(container);
+    assert.equal(body, '画好了\n[CQ:image,file=file:///F:/out/preview_1280.png]');
+    assert.equal(body.includes('MEDIA:'), false);
+    assert.deepEqual(container.config.pipelines['response.notice'], [
+      'favour-tags', 'media-extract', 'strip-markdown', 'typing-delay',
+    ]);
+    assert.ok(container.config.pipelines['response.transform'].includes('affection'));
+    assert.equal(container.config.pipelines['response.notice'].includes('affection'), false);
+    assert.equal(container.config.pipelines['response.notice'].includes('result-decorate'), false);
+    assert.equal(container.config.pipelines['response.notice'].includes('meme'), false);
   } finally {
     container.cleanup();
   }

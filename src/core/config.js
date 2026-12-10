@@ -322,7 +322,7 @@ const DEFAULTS = {
      * 不能复用 response.transform —— 好感度/评分/表情包那几个中间件都挂在
      * 「用户这一轮说了什么」上，唤醒通知没有 inbound 轮次，跑了会写脏数据。
      */
-    'response.notice': ['strip-markdown', 'typing-delay'],
+    'response.notice': ['favour-tags', 'media-extract', 'strip-markdown', 'typing-delay'],
   },
   plugins: [],
 };
