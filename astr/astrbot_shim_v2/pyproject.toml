@@ -1,0 +1,17 @@
+[project]
+name = "astrbot-shim-v2"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+  "aiohttp>=3.9", "aiosqlite", "httpx>=0.28", "pydantic>=2", "PyYAML", "Quart",
+  "sqlmodel", "numpy", "faiss-cpu", "packaging"
+]
+
+[project.optional-dependencies]
+tests = ["pytest", "pytest-asyncio"]
+
+[tool.pytest.ini_options]
+pythonpath = ["runtime", ".", ".."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-p no:cacheprovider"

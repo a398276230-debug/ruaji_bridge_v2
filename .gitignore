@@ -62,6 +62,8 @@ Desktop.ini
 # ==========================================
 # 6. AstrBot 统一宿主与插件生态 (astr/)
 # ==========================================
+astr/astrbot_shim_v2/config/global_config.yaml
+astr/astrbot_shim_v2/config/plugins/*.json
 astr/**/.venv/
 astr/**/.pytest_cache/
 astr/**/__pycache__/

@@ -1,0 +1,93 @@
+# Relative paths are anchored to this file. Copy to global_config.yaml or set
+# ASTRBOT_SHIM_CONFIG. Public values support ${NAME} and ${NAME:-fallback}.
+paths:
+  data_dir: ${SHIM_DATA_DIR:-../data}
+  plugin_dirs: [../../plugins]
+host:
+  name: AstrBot Shim v2
+  port: 8871
+  shadow_mode: true
+  enrich_timeout_ms: 5000
+  event_timeout_ms: 20000
+  decision_timeout_ms: 15000
+identity:
+  platform_id: aiocqhttp
+  bot_name: ${SHIM_BOT_NAME:-}
+  robot_id: ${SHIM_ROBOT_ID:-}
+  owner_id: ${SHIM_OWNER_ID:-}
+  admin_ids: []
+  wake_prefixes: []
+  command_prefixes: ['/']
+  # access_token_env: SHIM_ONEBOT_TOKEN
+persona:
+  default_persona_id: default
+  sync_with_soul_md: false
+  soul_md_path: null
+  fallback_system_prompt: ''
+bridge_callback:
+  outbound_url: http://127.0.0.1:29998/api/internal/shim/outbound
+  proactive_enabled: false
+  # token_env: SHIM_BRIDGE_TOKEN
+network:
+  trust_env: false
+  max_connections: 32
+  max_keepalive_connections: 16
+  loopback_direct: true
+  external_proxy_url: null
+  no_proxy_hosts: [localhost, '127.0.0.1', '::1']
+  timeout_s: 30
+providers:
+  # offline keeps SDK instances available but forbids all upstream calls.
+  # To enable requests, configure real endpoints, set the referenced env vars
+  # and switch mode to online. Never put credentials in YAML or endpoint URLs.
+  mode: offline
+  instances:
+    - id: main
+      capability: chat_completion
+      aliases: [primary]
+      base_url: https://chat.example.invalid/v1
+      api_key_env: SHIM_CHAT_KEY
+      model: chat-model
+      timeout_s: 120
+      max_retries: 2
+      # Omit use_proxy for automatic selection. true requires an explicit
+      # proxy for remote hosts, false always uses the direct connection pool.
+      use_proxy: false
+    - id: secondary
+      capability: chat_completion
+      base_url: https://secondary.example.invalid/v1
+      api_key_env: SHIM_SECONDARY_KEY
+      model: small-model
+    - id: vectors
+      capability: embedding
+      base_url: https://vectors.example.invalid/v1
+      api_key_env: SHIM_VECTOR_KEY
+      model: embedding-model
+      embedding_dim: 1024
+    - id: rank
+      capability: rerank
+      base_url: https://rank.example.invalid/v1
+      api_key_env: SHIM_RANK_KEY
+      model: rerank-model
+    - id: listen
+      capability: stt
+      base_url: https://audio.example.invalid/v1
+      api_key_env: SHIM_AUDIO_KEY
+      model: transcription-model
+    - id: speak
+      capability: tts
+      base_url: https://audio.example.invalid/v1
+      api_key_env: SHIM_AUDIO_KEY
+      model: speech-model
+      voice: alloy
+  routing:
+    default_chat_provider_id: main
+    default_embedding_provider_id: vectors
+    default_rerank_provider_id: rank
+    default_stt_provider_id: listen
+    default_tts_provider_id: speak
+    # Precedence per capability: explicit > session > plugin > default.
+    # A string selects chat. A map can select any subset of the five kinds.
+    by_plugin: {}  # e.g. {sample_plugin: {chat: secondary, rerank: rank}}
+    by_session: {}  # e.g. {'aiocqhttp:GroupMessage:42': 'primary:other-model'}
+session_overrides: {}  # e.g. {'aiocqhttp:GroupMessage:42': {wake_prefix: ['!']}}
