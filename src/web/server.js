@@ -26,7 +26,8 @@ import { createConfigApi } from './api/config.js';
 import { createHostApi } from './api/host.js';
 import { createPortrayalApi } from './api/portrayal.js';
 import { createPluginsConfigApi } from './api/plugins-config.js';
-import { handlePluginProxy, handleUnifiedHostProxy } from './proxy.js';
+import { createShimOutboundApi } from './api/shim-outbound.js';
+import { handlePluginProxy, handleUnifiedHostProxy, isLocalRequest } from './proxy.js';
 
 const PUBLIC_DIR = path.resolve(fileURLToPath(import.meta.url), '../public');
 
@@ -99,7 +100,21 @@ export class WebServer {
 
   async _handle(req, res) {
     const url = new URL(req.url, 'http://localhost');
-    const pathname = decodeURIComponent(url.pathname);
+    let pathname;
+    try {
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      return sendJson(res, 400, { ok: false, error: 'invalid_path', message: '路径编码不合法' });
+    }
+    // 在读取正文前校验来源。URL 会折叠 .. 路径，不能让管理请求落到其他 API。
+    const shim = pathname.startsWith('/api/shim/');
+    const internal = pathname === '/api/internal/shim/outbound';
+    if (req.url.startsWith('/api/shim/') && !shim) {
+      return sendJson(res, 400, { ok: false, error: 'invalid_path', message: '管理路径不合法' });
+    }
+    if ((shim || internal) && !isLocalRequest(req, internal)) {
+      return sendJson(res, 403, { ok: false, error: 'forbidden', message: '仅允许本机回环请求' });
+    }
 
     // CORS 一律不开：面板只在 loopback 上跑，开了反而给 DNS rebinding 留门
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -121,10 +136,15 @@ export class WebServer {
       if (!handler) return sendJson(res, 404, { error: `未知接口 ${key}` });
 
       let body = null;
-      if (req.method === 'POST' || req.method === 'PUT') {
+      if (shim || req.method === 'POST' || req.method === 'PUT') {
         try {
-          body = await readJsonBody(req);
+          const raw = await readBody(req);
+          // 管理面保留原始字节，包括 PATCH、DELETE 和大整数，交给宿主解析。
+          body = shim ? raw : parseJsonBody(raw);
         } catch (err) {
+          if (shim || internal) return sendJson(res, err.status ?? 400, {
+            ok: false, error: 'invalid_body', message: '请求体过大或格式错误',
+          });
           return sendJson(res, 400, { error: err.message });
         }
       }
@@ -143,7 +163,7 @@ export class WebServer {
     for (const [key, handler] of this.routes) {
       if (!key.endsWith('*')) continue;
       const [m, prefix] = key.slice(0, -1).split(' ');
-      if (m === method && pathname.startsWith(prefix)) return handler;
+      if ((m === method || m === 'ALL') && pathname.startsWith(prefix)) return handler;
     }
     return null;
   }
@@ -180,6 +200,7 @@ function buildRoutes(deps) {
     createSandboxApi(deps),
     createConfigApi(deps),
     createHostApi(deps),
+    createShimOutboundApi(deps),
     createPortrayalApi(deps),
     createPluginsConfigApi(deps),
   ];
@@ -201,28 +222,30 @@ export function sendJson(res, status, body) {
   res.end(text);
 }
 
-function readJsonBody(req) {
+function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on('data', (chunk) => {
+      if (size > MAX_BODY_BYTES) return;
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
-        reject(new Error(`请求体超过 ${MAX_BODY_BYTES} 字节上限`));
-        req.destroy();
+        reject(Object.assign(new Error(`请求体超过 ${MAX_BODY_BYTES} 字节上限`), { status: 413 }));
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks).toString('utf8');
-      if (!raw.trim()) return resolve({});
-      try {
-        resolve(JSON.parse(raw));
-      } catch (e) {
-        reject(new Error(`请求体不是合法 JSON: ${e.message}`));
-      }
-    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+function parseJsonBody(buffer) {
+  const raw = buffer.toString('utf8');
+  if (!raw.trim()) return {};
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    throw new Error(`请求体不是合法 JSON: ${e.message}`);
+  }
 }

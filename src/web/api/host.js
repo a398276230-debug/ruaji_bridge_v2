@@ -2,6 +2,8 @@
  * web/api/host.js — 统一宿主总览与插件聚合 API
  */
 
+import { handleShimProxy } from '../proxy.js';
+
 export function createHostApi(deps) {
   const hostUrl = deps.config?.unifiedHost?.baseUrl ?? 'http://127.0.0.1:8870';
 
@@ -42,6 +44,7 @@ export function createHostApi(deps) {
   }
 
   return {
+    'ALL /api/shim/*': (request) => handleShimProxy(request, hostUrl),
     'GET /api/host/overview': async () => forwardGet('/api/v1/overview'),
     'GET /api/host/providers': async () => forwardGet('/api/v1/providers'),
     'POST /api/host/providers/update': async ({ body }) => forwardPost('/api/v1/providers/update', body),

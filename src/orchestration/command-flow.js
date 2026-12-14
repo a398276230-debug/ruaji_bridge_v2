@@ -29,6 +29,8 @@ import { splitIntoSegments } from './sentence-splitter.js';
 import { PiSessionStore } from '../storage/pi-session-store.js';
 import { ProcessProbe } from '../adapters/pi/process-probe.js';
 
+import { segmentsToText } from '../adapters/napcat/cq.js';
+import { isLoopback } from '../plugins/manifest-loader.js';
 import { findCommand } from '../core/command-registry.js';
 import { sendLaneKey } from './session-send-queue.js';
 
@@ -104,6 +106,30 @@ function parseModelCommand(cmd) {
   return { action: global ? 'global' : 'set', payload };
 }
 
+// Phase 3 导出完整命令名（含父组），默认权限由宿主显式导出为 member。
+// 同名注册与父组权限取交集，避免公开别名覆盖受限命令。
+function indexShimCommands(rows) {
+  const entries = [];
+  for (const row of rows) {
+    if (typeof row?.command !== 'string' || !row.command.trim()) continue;
+    for (const value of [row.command, ...(Array.isArray(row.aliases) ? row.aliases : [])]) {
+      if (typeof value !== 'string') continue;
+      const name = value.trim().replace(/^[/#]/, '');
+      if (name) entries.push({ name, permission: row.permission });
+    }
+  }
+  return entries.sort((a, b) => b.name.length - a.name.length);
+}
+
+function allowsShimCommand(role, permission) {
+  switch (permission) {
+    case 'all': case 'member': return true;
+    case 'admin': return role === 'owner' || role === 'admin';
+    case 'owner': return role === 'owner';
+    default: return false;
+  }
+}
+
 export class CommandFlow {
   /**
    * @param {object} opts
@@ -140,6 +166,8 @@ export class CommandFlow {
     this.config = opts.config;
     this.log = opts.logger?.child({ component: 'command-flow' }) ?? console;
     this.hostUrl = opts.config?.unifiedHost?.baseUrl || '';
+    this.commandCache = { entries: [], expiresAt: 0, pending: null };
+    this.fetch = opts.fetchImpl ?? globalThis.fetch;
   }
 
   /**
@@ -164,9 +192,8 @@ export class CommandFlow {
     }
 
     const entry = findCommand(cmd);
+    if (!entry) return this._handleShimCommand(inbound, cmd);
     const role = getIdentityRole(inbound.userId, this.config.identity);
-    // Unknown slash commands must not become an unguarded path to upstream tools.
-    if (!entry) return role === 'owner' ? { handled: false, command: null } : this._deny(inbound, cmd);
     inbound.flags.isCommand = true;
     if (!canUseCommand(role, entry.id, this.config.identity)) return this._deny(inbound, entry.id);
     if (entry.forward) return { handled: false, command: null };
@@ -176,6 +203,78 @@ export class CommandFlow {
     }
     if (entry.template) return this[entry.handler](inbound, entry.template, entry.id);
     return this[entry.handler](inbound, cmd);
+  }
+
+  async _shimCommands() {
+    const cache = this.commandCache;
+    if (Date.now() < cache.expiresAt) return cache.entries;
+    if (cache.pending) return cache.pending;
+    cache.pending = this._fetchShimCommands().finally(() => { cache.pending = null; });
+    return cache.pending;
+  }
+
+  async _fetchShimCommands() {
+    const cache = this.commandCache;
+    try {
+      const host = new URL(this.hostUrl);
+      if (!isLoopback(host.hostname) || host.protocol !== 'http:' || host.username || host.password ||
+          !(Number(host.port) >= 1024)) throw new Error('invalid_host');
+      if (host.hostname === 'localhost') host.hostname = '127.0.0.1';
+      cache.origin = host.origin;
+      const res = await this.fetch(`${host.origin}/api/v1/commands`, {
+        headers: { Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(2000),
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        throw new Error('commands_unavailable');
+      }
+      const data = await res.json();
+      if (data?.ok !== true || !Array.isArray(data.commands)) throw new Error('invalid_catalog');
+      cache.entries = indexShimCommands(data.commands);
+      cache.expiresAt = Date.now() + 30000;
+    } catch {
+      // 旧宿主没有 commands 端点。短暂负缓存，刷新失败时不沿用过期权限。
+      cache.entries = [];
+      cache.expiresAt = Date.now() + 5000;
+    }
+    return cache.entries;
+  }
+
+  async _handleShimCommand(inbound, cmd) {
+    const text = cmd.slice(1).trim();
+    // 固定命令（如不接受参数的 /stop）即使附带参数也不交给同名插件。
+    const reserved = findCommand(cmd.split(/\s/, 1)[0]);
+    const entries = this.hostUrl && text && !reserved ? await this._shimCommands() : [];
+    const matches = entries.filter(({ name }) => text === name ||
+      (text.startsWith(name) && /^\s/.test(text.slice(name.length))));
+    const role = getIdentityRole(inbound.userId, this.config.identity);
+    if (!matches.length) {
+      return role === 'owner' ? { handled: false, command: null } : this._deny(inbound, cmd);
+    }
+    const command = cmd[0] + matches[0].name;
+    inbound.flags.isCommand = true;
+    if (!matches.every(({ permission }) => allowsShimCommand(role, permission))) return this._deny(inbound, command);
+    try {
+      const flags = { ...inbound.flags, role, isAdmin: role === 'admin', isOwner: role === 'owner' };
+      const res = await this.fetch(`${this.commandCache.origin}/api/v1/commands/execute`, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ ...inbound, event: 'message.received', role, flags,
+          isPrivate: inbound.messageType === MESSAGE_TYPES.PRIVATE, command: cmd, text: cmd, content: cmd }),
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        throw new Error('command_failed');
+      }
+      const data = await res.json();
+      if (data?.ok !== true) throw new Error('command_failed');
+      const segments = Array.isArray(data.replySegments) ? data.replySegments : [];
+      const reply = typeof data.reply === 'string' && data.reply.trim() ? data.reply : segmentsToText(segments);
+      if (reply) this._reply(inbound, reply, command, { origin: 'shim' }, { segments });
+    } catch {
+      this.log.warn('垫片命令中继失败', { correlationId: inbound.correlationId, command });
+    }
+    return { handled: true, command };
   }
 
   _startCollect(inbound, cmd) {
@@ -926,6 +1025,7 @@ export class CommandFlow {
    * @param {boolean} [opts.immediate] true = 即时回执（redirect ack 这类
    *        "生成在途也要立刻可见"的提示），绕过会话输出租约直发 Sender，
    *        不积压到整轮回复之后。内容型命令回执不要打开这个开关。
+   * @param {Array} [opts.segments] 垫片返回的原始 OneBot 消息段
    * @param {string} [opts.owner] 观测用的发送方标注（默认 'command'）
    */
   _reply(inbound, text, command, extraMetadata = {}, opts = {}) {
@@ -938,6 +1038,7 @@ export class CommandFlow {
       },
       replyToUserId: inbound.userId,
       text,
+      segments: opts.segments,
       metadata: { isFirst: true, command, ...extraMetadata },
     });
     const owner = opts.owner ?? 'command';

@@ -6,7 +6,8 @@
  * 2. 自动清洗阻止 iframe 嵌入的响应头（X-Frame-Options、CSP frame-ancestors）
  * 3. 透传请求体、查询参数、状态码与响应流
  *
- * 两个入口：
+ * 三个入口：
+ *   /api/shim/<path>           垫片管理 API（仅同源，隔离请求与响应头）
  *   /proxy/plugin/<port>/<path>  任意本地插件服务（注入 <base>，让相对引用直连源站）
  *   /plug/<path>                 统一宿主原生页面（不注入 <base>，保持同源回环）
  */
@@ -14,6 +15,57 @@
 import http from 'node:http';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+// 不信任转发头。回调只接受后端请求，管理面允许面板自己的 Origin。
+export function isLocalRequest(req, internal) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress)) return false;
+  const { host, origin, forwarded, 'x-forwarded-for': forwardedFor } = req.headers;
+  if (!/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host)) return false;
+  if (internal) return origin == null && forwarded == null && forwardedFor == null;
+  return origin == null || origin === `http://${host}`;
+}
+
+/** 管理 API 不复用 iframe 的头策略。只传 JSON 协商头，不跟随重定向。 */
+export async function handleShimProxy({ req, res, url, pathname, body }, baseUrl) {
+  let target;
+  try {
+    target = new URL(baseUrl);
+  } catch {
+    return { status: 502, body: { ok: false, error: 'invalid_host', message: '宿主地址不合法' } };
+  }
+  if (!LOOPBACK_HOSTS.has(target.hostname) || target.protocol !== 'http:' ||
+      target.username || target.password || !(Number(target.port) >= 1024)) {
+    return { status: 403, body: { ok: false, error: 'forbidden_host', message: '仅允许本机回环 HTTP 宿主' } };
+  }
+  const suffix = pathname.slice('/api/shim/'.length);
+  if (!url.pathname.startsWith('/api/shim/') || /[\\\x00-\x1f]|(?:^|\/)\.{1,2}(?:\/|$)/.test(suffix)) {
+    return { status: 400, body: { ok: false, error: 'invalid_path', message: '管理路径不合法' } };
+  }
+  if (target.hostname === 'localhost') target.hostname = '127.0.0.1';
+  target.pathname = '/api/v2/admin/' + url.pathname.slice('/api/shim/'.length);
+  target.search = url.search;
+  try {
+    const upstream = await fetch(target, {
+      method: req.method,
+      headers: {
+        accept: req.headers.accept ?? 'application/json',
+        'content-type': req.headers['content-type'] ?? 'application/json',
+      },
+      body: body.length ? body : undefined,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(30000),
+    });
+    const bytes = Buffer.from(await upstream.arrayBuffer());
+    res.writeHead(upstream.status, {
+      'Content-Type': upstream.headers.get('content-type') ?? 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(bytes);
+  } catch (err) {
+    return { status: err.name === 'TimeoutError' ? 504 : 502,
+      body: { ok: false, error: 'shim_unavailable', message: '垫片管理接口不可用' } };
+  }
+}
 
 export function handlePluginProxy(req, res, pathname) {
   // 匹配 /proxy/plugin/<port>/<subpath>
@@ -29,8 +81,8 @@ export function handlePluginProxy(req, res, pathname) {
   const url = new URL(req.url, 'http://localhost');
   const targetPath = subpath + (url.search || '');
 
-  // 端口安全范围限制：仅限非特权本地端口 (1024 - 65535)
-  if (isNaN(port) || port < 1024 || port > 65535) {
+  // 禁止面板代理回自身，否则会把外部请求伪装成本机回调。
+  if (isNaN(port) || port < 1024 || port > 65535 || port === req.socket?.localPort) {
     res.writeHead(403, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: '禁止代理到受保护系统端口' }));
     return;
