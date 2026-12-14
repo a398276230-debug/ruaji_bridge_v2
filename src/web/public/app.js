@@ -2316,152 +2316,69 @@ async function testModelConnection(type) {
   }
 }
 
-// ============================================================ 统一宿主与模型池
+// ============================================================ AstrBot 垫片中心
+
+let currentPluginPortalUrl = '';
+let pendingPluginPortalTarget = null;
+
+function openPluginPortal(url, title = '') {
+  if (!url) return;
+  pendingPluginPortalTarget = { url, title };
+  currentPluginPortalUrl = url;
+  switchView('plugins-portal');
+}
+
+let shimAdminPromise = null;
+async function getShimAdmin() {
+  if (!shimAdminPromise) {
+    shimAdminPromise = import('./shim-admin.js').then(({ createShimAdmin }) => createShimAdmin({
+      toast,
+      onOpenPluginPortal: openPluginPortal,
+    }));
+  }
+  return shimAdminPromise;
+}
 
 async function renderHost() {
-  const [overview, providersData] = await Promise.all([
-    api('/api/host/overview').catch((e) => ({ ok: false, error: e.message })),
-    api('/api/host/providers').catch((e) => ({ ok: false, error: e.message })),
-  ]);
-
-  if (!overview.ok) {
-    $('#host-overview-cards').innerHTML = `<div class="card err"><h3>统一宿主连接失败</h3><p class="err">${esc(overview.error)}</p></div>`;
-    return;
-  }
-
-  // 1. 总览卡片
-  $('#host-overview-cards').innerHTML = `
-    <div class="card ok">
-      <h3>宿主状态</h3>
-      <p class="big">${esc(overview.host?.status ?? 'healthy')}</p>
-      <p class="meta">端口 :${overview.host?.port} · 影子模式: ${overview.host?.shadowMode ? '是' : '否'}</p>
-    </div>
-    <div class="card">
-      <h3>已挂载插件</h3>
-      <p class="big">${overview.plugins?.mounted ?? 0} 个</p>
-      <p class="meta">${Object.keys(overview.plugins?.details ?? {}).join(', ')}</p>
-    </div>
-    <div class="card">
-      <h3>人格 (Persona)</h3>
-      <p class="big">${esc(overview.persona?.default ?? 'ruaji')}</p>
-      <p class="meta">直连: ${esc(overview.persona?.soulPath ? overview.persona.soulPath.split(/[/\\\\]/).slice(-2).join('/') : 'SOUL.md')}</p>
-    </div>
-  `;
-
-  // 2. 全局默认模型卡片回显与保存交互
-  const provList = providersData.providers ?? [];
-  const defaultModel = overview.host?.defaultModel ?? '';
-  const defaultModelInput = $('#host-default-model-input');
-  // 本页参与 5s 自动刷新（scheduleAutoRefresh 只豁免 sandbox/settings/plugins-portal），
-  // 无条件回写会把用户正在敲的模型名冲掉，所以聚焦时跳过。
-  if (defaultModelInput && document.activeElement !== defaultModelInput) {
-    defaultModelInput.value = defaultModel;
-  }
-  // 候选模型来自宿主已注册的聊天 Provider，不在前端硬编码第二份清单
-  const modelDatalist = $('#preset-host-default-models');
-  if (modelDatalist && providersData.availableModels?.length) {
-    modelDatalist.innerHTML = providersData.availableModels
-      .map((m) => `<option value="${esc(m)}"></option>`).join('');
-  }
-  const saveDefaultModelBtn = $('#host-save-default-model-btn');
-  if (saveDefaultModelBtn) {
-    saveDefaultModelBtn.onclick = async () => {
-      const newModel = (defaultModelInput?.value || '').trim();
-      if (!newModel) {
-        toast('默认模型名称不能为空', true);
-        return;
-      }
-      saveDefaultModelBtn.disabled = true;
-      toast(`正在将全局默认模型切换为 ${newModel}…`);
-      try {
-        const resp = await api('/api/host/providers/update', {
-          method: 'POST',
-          body: { id: 'llm', model: newModel },
-        });
-        toast(`全局默认模型已成功更新并落盘: ${resp.model || newModel}`);
-        await renderHost();
-      } catch (err) {
-        toast(`更新失败: ${err.message}`, true);
-      } finally {
-        saveDefaultModelBtn.disabled = false;
-      }
-    };
-  }
-
-  // 3. 供应商池列表
-  const provTbody = $('#providers-table tbody');
-  provTbody.innerHTML = provList.map((p) => `
-    <tr>
-      <td><code>${esc(p.id)}</code></td>
-      <td><span class="pill ok">${esc(p.type)}</span></td>
-      <td><code>${esc(p.baseUrl)}</code></td>
-      <td><code>${esc(p.model || '-')}</code></td>
-      <td><code>${esc(p.apiKeyMasked)}</code></td>
-      <td>
-        <button class="btn btn-sm ghost" data-provider-id="${esc(p.id)}" data-base-url="${esc(p.baseUrl)}" data-model="${esc(p.model || '')}">
-          编辑接口
-        </button>
-      </td>
-    </tr>
-  `).join('') || (providersData.ok
-    ? '<tr><td colspan="6" class="empty">无接口通道配置</td></tr>'
-    // 本页每 5s 自动刷新一次，失败提示必须是内联的——用 toast 会一直弹
-    : `<tr><td colspan="6" class="empty err">接口供应商池读取失败：${esc(providersData.error ?? '未知错误')}</td></tr>`);
-
-  $$('#providers-table button').forEach((btn) => {
-    btn.onclick = async () => {
-      const pid = btn.dataset.providerId;
-      const currentUrl = btn.dataset.baseUrl;
-      const currentModel = btn.dataset.model;
-      const newUrl = prompt(`修改通道 [${pid}] 的 Base URL:`, currentUrl);
-      if (newUrl === null) return;
-      let newModel = null;
-      if (pid === 'llm' || currentModel) {
-        newModel = prompt(`修改通道 [${pid}] 的模型名称 (留空保持不变):`, currentModel);
-        if (newModel === null) return;
-      }
-      const newKey = prompt(`输入新 API Key (留空表示不修改):`, '');
-      if (newKey === null) return;
-
-      if (pid === 'embedding' && newModel && newModel.trim() && newModel.trim() !== currentModel) {
-        // 换向量模型必然改变向量空间，旧 FAISS 索引不会跟着变，检索会静默地错
-        if (!confirm(`即将把 embedding 模型从 [${currentModel || '未设置'}] 换成 [${newModel.trim()}]。
-
-现有 FAISS 索引是旧模型建立的，不重建索引的话检索结果不可信。确认继续？`)) return;
-      }
-
-      toast(`正在更新接口通道 ${pid}…`);
-      const body = { id: pid, baseUrl: newUrl.trim() };
-      if (newModel && newModel.trim()) body.model = newModel.trim();
-      if (newKey.trim()) body.apiKey = newKey.trim();
-      try {
-        const resp = await api('/api/host/providers/update', { method: 'POST', body });
-        toast(resp.warning || `通道 ${pid} 接口配置已成功保存！`, Boolean(resp.warning));
-        await renderHost();
-      } catch (err) {
-        toast(`保存失败: ${err.message}`, true);
-      }
-    };
-  });
-
-  // 4. 存储分布
-  const storageTbody = $('#host-storage-table tbody');
-  const storage = overview.storage ?? {};
-  storageTbody.innerHTML = Object.entries(storage).map(([pkg, info]) => `
-    <tr>
-      <td><code>data/plugin_data/${esc(pkg)}</code></td>
-      <td class="num"><strong>${esc(info.sizeReadable)}</strong> (${info.sizeBytes.toLocaleString()} bytes)</td>
-    </tr>
-  `).join('') || '<tr><td colspan="2" class="empty">无数据目录</td></tr>';
+  const admin = await getShimAdmin();
+  await admin.refresh();
 }
 
 // ============================================================ 插件聚合门户
 
-let currentPluginPortalUrl = '';
-
 async function renderPluginsPortal() {
-  const res = await api('/api/host/plugins-pages').catch((e) => ({ ok: false, error: e.message, pages: [] }));
-  const pages = res.pages ?? [];
+  const [shimPlugsRes, shimRulesRes, legacyRes] = await Promise.all([
+    api('/api/shim/plugins').catch(() => ({ ok: false, plugins: [] })),
+    api('/api/shim/behavior/rules').catch(() => ({ ok: false, rules: null })),
+    api('/api/host/plugins-pages').catch(() => ({ ok: false, pages: [] })),
+  ]);
+
+  const byUrl = new Map();
+  const addPage = (title, url) => {
+    const clean = String(url || '').trim();
+    if (!clean || byUrl.has(clean)) return;
+    byUrl.set(clean, { title: title || clean, url: clean });
+  };
+
+  for (const p of shimPlugsRes.plugins || []) {
+    for (const wp of p.webPages || []) {
+      addPage(wp.title || p.displayName || p.id, wp.url);
+    }
+    const managed = shimRulesRes.rules?.plugin_profiles?.[p.id]?.managed_web_server;
+    if (managed?.enabled && managed?.port) {
+      addPage(`${p.displayName || p.id} (:${managed.port})`, `/proxy/plugin/${managed.port}/`);
+    }
+  }
+  for (const p of legacyRes.pages || []) {
+    const finalUrl = p.url || (p.port ? `http://127.0.0.1:${p.port}/` : '');
+    addPage(p.title, finalUrl);
+  }
+  if (pendingPluginPortalTarget?.url) {
+    addPage(pendingPluginPortalTarget.title || pendingPluginPortalTarget.url, pendingPluginPortalTarget.url);
+    pendingPluginPortalTarget = null;
+  }
+
+  const pages = [...byUrl.values()];
   const bar = $('#plugin-tabs-bar');
 
   if (!pages.length) {
@@ -2469,31 +2386,24 @@ async function renderPluginsPortal() {
     return;
   }
 
-function resolvePortalUrl(p) {
-    return p.url || (p.port ? `http://127.0.0.1:${p.port}/` : '');
-  }
-
   bar.innerHTML = `
-    <div style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
-      <div>
-        ${pages.map((p, idx) => {
-          const finalUrl = resolvePortalUrl(p);
-          return `
-            <button class="btn btn-sm ${currentPluginPortalUrl === finalUrl || (!currentPluginPortalUrl && idx === 0) ? 'primary' : 'ghost'}" data-url="${esc(finalUrl)}" style="margin-right: 8px;">
+    <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; flex-wrap: wrap; gap: 8px;">
+      <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+        ${pages.map((p, idx) => `
+            <button class="btn btn-sm ${currentPluginPortalUrl === p.url || (!currentPluginPortalUrl && idx === 0) ? 'primary' : 'ghost'}" data-url="${esc(p.url)}">
               ${esc(p.title)}
             </button>
-          `;
-        }).join('')}
+          `).join('')}
       </div>
       <div style="display: flex; gap: 8px;">
-        <button class="btn btn-sm ghost" id="btn-refresh-plugin-iframe" title="重新载入内嵌页面">🔄 刷新</button>
-        <a class="btn btn-sm ghost" id="btn-open-plugin-external" href="#" target="_blank" rel="noopener noreferrer" title="在独立浏览器标签页中打开">↗ 独立新窗口打开</a>
+        <button class="btn btn-sm ghost" id="btn-refresh-plugin-iframe" title="重新载入内嵌页面">刷新</button>
+        <a class="btn btn-sm ghost" id="btn-open-plugin-external" href="#" target="_blank" rel="noopener noreferrer" title="在独立浏览器标签页中打开">独立新窗口打开</a>
       </div>
     </div>
   `;
 
-  if (!currentPluginPortalUrl && pages[0]) {
-    currentPluginPortalUrl = resolvePortalUrl(pages[0]);
+  if (!currentPluginPortalUrl || !pages.some((p) => p.url === currentPluginPortalUrl)) {
+    currentPluginPortalUrl = pages[0].url;
   }
 
   const iframe = $('#plugin-portal-iframe');
@@ -2525,7 +2435,7 @@ function resolvePortalUrl(p) {
       if (currentPluginPortalUrl !== targetUrl) {
         updateActivePortal(targetUrl);
       }
-      $$('#plugin-tabs-bar button[data-url]').forEach((b) => b.className = 'btn btn-sm ghost');
+      $$('#plugin-tabs-bar button[data-url]').forEach((b) => { b.className = 'btn btn-sm ghost'; });
       btn.className = 'btn btn-sm primary';
     };
   });
@@ -2559,7 +2469,7 @@ export async function refresh() {
 }
 
 // 表单 / CRUD 页面不参与自动刷新，避免 5 秒一次重渲染打断用户正在敲的输入
-const NO_AUTOREFRESH = new Set(['sandbox', 'settings', 'plugins-portal', 'lorebooks']);
+const NO_AUTOREFRESH = new Set(['host', 'sandbox', 'settings', 'plugins-portal', 'lorebooks']);
 
 function scheduleAutoRefresh() {
   clearInterval(state.timer);
