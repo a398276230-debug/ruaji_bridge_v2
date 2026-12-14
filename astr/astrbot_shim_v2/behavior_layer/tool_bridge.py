@@ -1,0 +1,82 @@
+"""Live tool view. No second tool registry or plugin-specific implementations."""
+import inspect
+import time
+
+from astrbot.core.agent.tool import FunctionTool
+from astrbot.core.star.star_handler import EventType as E
+from .event_mapper import wrapper
+
+
+class ToolBridge:
+    def __init__(self, mapper):
+        self.mapper = mapper
+        self.context = mapper.context
+
+    def _entries(self, event=None):
+        registry = self.context.llm_tools
+        entries = {}
+        for tool in registry.get_tools():
+            package = registry.owners[tool.name]
+            item = self.mapper.manager.loaded.get(package)
+            if package and (not item or not item.metadata or not item.metadata.activated):
+                continue
+            if not getattr(tool, 'active', True):
+                continue
+            if event and not self.mapper.rules.allows(package, E.OnCallingFuncToolEvent, event):
+                continue
+            aliases = self.mapper.rules.profile(package).get('tool_aliases', {})
+            name = aliases.get(tool.name, tool.name)
+            if name in entries:
+                raise ValueError(f'Duplicate exported tool {name}')
+            entries[name] = (package, tool)
+        return entries
+
+    def active(self, event):
+        def adapt(name):
+            async def invoke(ctx, **arguments):
+                payload = self.mapper.serialize(E.OnCallingFuncToolEvent, ctx.context.event)
+                return await self.call(name, arguments, payload)
+            return invoke
+
+        return [FunctionTool(name=t['name'], description=t['description'], parameters=t['inputSchema'],
+                             handler=adapt(t['name'])) for t in self.list_tools(event)]
+
+    def list_tools(self, event=None):
+        output = []
+        for name, (package, tool) in self._entries(event).items():
+            schema = tool.parameters
+            if isinstance(schema, list):
+                schema = dict(type='object', properties={arg['name']: {
+                    k: v for k, v in arg.items() if k not in ('name', 'required')} for arg in schema},
+                    required=[arg['name'] for arg in schema if arg.get('required')])
+            output.append(dict(name=name, pluginId=package, description=tool.description,
+                               inputSchema=schema, parameters=schema))
+        return output
+
+    async def call(self, name, arguments, payload):
+        event = self.mapper.build(payload)
+        package, tool = self._entries(event)[name]
+        start = time.monotonic()
+        for kind in (E.OnCallingFuncToolEvent, E.OnUsingLLMToolEvent):
+            if await self.mapper.dispatch(event, kind, name, arguments):
+                raise PermissionError('Tool call intercepted')
+        result = None
+        try:
+            with self.mapper.manager.scope(package):
+                fn = tool.run if isinstance(tool, FunctionTool) else tool.call
+                params = tuple(inspect.signature(fn).parameters.values())
+                args = []
+                if params and params[0].name in ('event', 'evt', 'message_event'):
+                    args.append(event)
+                elif isinstance(tool, FunctionTool) or (params and params[0].name in (
+                        'context', 'ctx', 'wrapper', 'run_context')):
+                    args.append(wrapper(self.context, event))
+                result = fn(*args, **arguments)
+                if inspect.isawaitable(result):
+                    result = await result
+                if inspect.isasyncgen(result):
+                    result = '\n'.join([str(part) async for part in result])
+                return result
+        finally:
+            event.set_extra('tool_elapsed_ms', round((time.monotonic() - start) * 1000))
+            await self.mapper.dispatch(event, E.OnLLMToolRespondEvent, name, arguments, result)

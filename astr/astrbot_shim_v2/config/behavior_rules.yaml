@@ -1,0 +1,70 @@
+version: 2
+defaults:
+  group_window_size: 20
+  context_stage_order: 50
+  context_slot: extra
+  allow_proactive_send: true
+  allow_startup_broadcast: false
+  allowed_onebot_actions: [get_group_info, get_group_member_list, get_group_member_info, get_msg, get_forward_msg, send_poke]
+
+global_guards:
+  - id: owner_private_mem0_isolation
+    applies_to_plugins: [astrbot_plugin_livingmemory]
+    events: ['*']
+    skip_when: {is_private: true, sender_is_owner: true}
+  - id: proactive_turn_favour_exemption
+    applies_to_plugins: [astrbot_plugin_Favour_Ultra]
+    events: [OnLLMRequestEvent, OnLLMResponseEvent]
+    skip_when: {trigger_type: ai_decision}
+
+plugin_profiles:
+  astrbot_plugin_livingmemory:
+    context_stage_order: 10
+    ready_attribute: event_handler
+    config_policy_locks:
+      access_control.owner_ids: '${global.identity.owner_id}'
+    tool_aliases:
+      recall_long_term_memory: recall_long_term_memory
+      memorize_long_term_memory: memorize_long_term_memory
+  astrbot_plugin_Favour_Ultra:
+    context_stage_order: 15
+    ready_attribute: db_manager._initialized
+    reply_preflight_method: check_reply_gate
+    final_pass_only: true
+    storage_guardian:
+      database: astrbot_plugin_favour_ultra/favour.db
+      table: favour_records
+      pin_owner_record: {enabled: true, favour: 1000, relationship: 亲密, is_unique: true}
+      deny_tables: [blacklist, cold_violence]
+  astrbot_plugin_group_chat_plus:
+    context_stage_order: 90
+    context_slot: recent
+    context_dedupe_key: recent-group-context
+    adapter_message_filter: commands_only
+    request_extras:
+      _group_chat_plus_request: true
+      _group_chat_plus_current_message: '$text'
+      _group_chat_plus_prompt: '$prompt'
+      _group_chat_plus_contexts: '$contexts'
+      _group_chat_plus_system_prompt: '$recent'
+      _group_chat_plus_image_urls: '$image_urls'
+      _group_chat_plus_enable_tools_reminder: true
+    decision_provider:
+      enabled: true
+      priority: 10
+      steps:
+        - method: _perform_initial_checks
+          outputs: [proceed, platform_name, is_private, chat_id]
+          require: proceed
+        - method: _check_message_triggers
+          outputs: [is_at_message, has_trigger_keyword, matched_trigger_keyword]
+          direct_if: [is_at_message, has_trigger_keyword]
+        - method: _check_probability
+          require: result
+        - method: _check_ai_decision
+          require: result
+    managed_web_server:
+      enabled: false  # Explicit opt-in after cutover. The plugin can also start its own server.
+      class_entry: astrbot_plugin_group_chat_plus.web.server:WebPanelServer
+      host: 127.0.0.1
+      port: 1451
