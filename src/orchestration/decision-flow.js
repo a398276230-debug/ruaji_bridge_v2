@@ -29,6 +29,7 @@
 import { CAPABILITIES, ROUTES, TRIGGER_TYPES, normalizeRoute } from '../contracts/capabilities.js';
 import { canIntervene, getIdentityRole } from '../core/permission-policy.js';
 import { MESSAGE_TYPES } from '../contracts/messages.js';
+import { WAKE_REDIRECT_PREFIX } from '../adapters/hermes/wake-extractor.js';
 import { PreemptedError } from '../contracts/errors.js';
 import { evaluateRateLimit, resolveRateLimitPolicy } from '../core/rate-limit-policy.js';
 
@@ -254,13 +255,17 @@ export class DecisionFlow {
     const key = inbound.executionKey;
     await this.sessions.waitForStop(key);
     if (!this.sessions.isBusy(key)) return { action: 'start' };
+    const active = this.sessions.getActive(key);
+    // /new 或跨日后，旧唤醒轮继续向原会话回传，但不能再占用新会话。
+    if (active?.wake && this.modelRouter?.getSessionId(key) !== active.wake.currentId) {
+      this.sessions.endExecution(key, active.controller);
+      return { action: 'start' };
+    }
 
     const role = getIdentityRole(inbound.userId, this.config.identity);
     const isAuto = decision?.route === ROUTES.AUTO || inbound.extensions?.proactive === true;
     if (!isAuto && canIntervene(role)) {
-      const interventionActive = this.sessions.getActive(key);
       if (role === 'admin') {
-        const active = this.sessions.getActive(key);
         const gate = await this._checkIntervention(inbound, decision);
         if (!gate.allowed || getIdentityRole(inbound.userId, this.config.identity) !== 'admin') {
           this.log.info('管理员介入未通过门禁', { userId: inbound.userId, reason: gate.reason });
@@ -270,13 +275,24 @@ export class DecisionFlow {
         if (!this.sessions.isBusy(key)) return { action: 'start' };
         if (this.sessions.getActive(key) !== active) return { action: 'queue' };
       }
+      const wake = active?.wake;
       const redirectText = this._redirectTextOf(inbound);
+      // 只向发起 wake 时的上游会话注入。轮换后和纯文本搬运轮都走排队。
+      if (wake && (!wake.interactive || this.modelRouter?.getSessionId(key) !== wake.currentId)) {
+        return { action: 'queue' };
+      }
       if (this.config.decision.ownerRedirect !== false && this.modelRouter && redirectText) {
-        const active = this.sessions.getActive(key);
-        const result = await this.modelRouter.redirect(
-          active?.sessionKey ?? key,
-          redirectText,
-        );
+        let result;
+        try {
+          result = await this.modelRouter.redirect(
+            active?.sessionKey ?? key,
+            wake ? WAKE_REDIRECT_PREFIX + redirectText : redirectText,
+            wake ? { sessionOverrideId: wake.sessionId } : undefined,
+          );
+        } catch (err) {
+          if (!wake && !active?.waitingForOutput) throw err;
+          return { action: 'queue' };
+        }
         if (result.ok) {
           this.log.info('管理者补充已并入在途生成（redirect），不打断当前轮', {
             correlationId: inbound.correlationId,
@@ -284,6 +300,7 @@ export class DecisionFlow {
           });
           return { action: 'awaiting', redirected: true };
         }
+        if (wake || active?.waitingForOutput) return { action: 'queue' };
         this.log.info('redirect 未被接受，回退硬打断', {
           correlationId: inbound.correlationId,
           executionKey: key,
@@ -293,7 +310,7 @@ export class DecisionFlow {
       }
       if (role === 'admin' && getIdentityRole(inbound.userId, this.config.identity) !== 'admin') return { action: 'drop' };
       if (!this.sessions.isBusy(key)) return { action: 'start' };
-      if (this.sessions.getActive(key) !== interventionActive) return { action: 'queue' };
+      if (wake || active?.waitingForOutput || this.sessions.getActive(key) !== active) return { action: 'queue' };
       const releaseStop = this.sessions.holdForStop(key);
       const preempted = this.sessions.preempt(
         key,
@@ -304,7 +321,7 @@ export class DecisionFlow {
       let stopResult;
       try {
         if (preempted && typeof this.modelRouter?.stop === 'function') {
-          stopResult = await this.modelRouter.stop(interventionActive?.sessionKey ?? key, { timeoutMs: 2500 });
+          stopResult = await this.modelRouter.stop(active?.sessionKey ?? key, { timeoutMs: 2500 });
         }
       } catch (err) {
         stopResult = { ok: false, code: 'stop_failed', detail: err.message };

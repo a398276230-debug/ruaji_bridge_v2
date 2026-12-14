@@ -329,6 +329,8 @@ export class InboundFlow {
     }
     if (arbitration.action === 'queue') {
       this._buffer(inbound, decision);
+      // 等待 redirect / 门禁期间，原执行可能已结束并检查过空缓冲。
+      this.resumePending(inbound.executionKey);
       return;
     }
 
@@ -544,6 +546,13 @@ export class InboundFlow {
     buf.pending.push({ inbound, decision, queuedAt: this.sessions.now() });
   }
 
+  resumePending(executionKey) {
+    const buf = this.sessions.getBuffer(executionKey);
+    if (buf.pending.length && !buf.timer && !this.sessions.isBusy(executionKey)) {
+      this._scheduleGeneration(executionKey);
+    }
+  }
+
   _scheduleGeneration(executionKey) {
     const buf = this.sessions.getBuffer(executionKey);
     if (buf.timer) clearTimeout(buf.timer);
@@ -689,9 +698,7 @@ export class InboundFlow {
     } finally {
       stopInputStatus?.();
       this.sessions.endExecution(executionKey, controller);
-      // 排队期间积压的消息：本轮结束后再跑一次
-      const buf = this.sessions.getBuffer(executionKey);
-      if (buf.pending.length > 0 && !buf.timer) this._scheduleGeneration(executionKey);
+      this.resumePending(executionKey);
     }
   }
 

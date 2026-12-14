@@ -473,7 +473,7 @@ export class OpenAiCompatibleAdapter {
    *   ok=false 且 code='no_active_run'/'redirect_not_accepted' 表示没有在途轮可并入，
    *   调用方应回退到下一轮排队或硬打断。
    */
-  async redirect(sessionKey, text, { timeoutMs = 8000 } = {}) {
+  async redirect(sessionKey, text, { timeoutMs = 8000, sessionOverrideId } = {}) {
     const key = OpenAiCompatibleAdapter.sanitizeSessionKey(sessionKey);
     const cleaned = String(text ?? '').trim();
     if (!key || !cleaned) return { ok: false, code: 'invalid_input', detail: '空的会话键或文本' };
@@ -481,7 +481,7 @@ export class OpenAiCompatibleAdapter {
     const url = `${this.baseUrl.replace(/\/v1$/, '')}/v1/chat/redirect`;
     const headers = { 'Content-Type': 'application/json' };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
-    if (this.sessionHeader) headers[this.sessionHeader] = this.getSessionId(sessionKey);
+    if (this.sessionHeader) headers[this.sessionHeader] = sessionOverrideId || this.getSessionId(sessionKey);
 
     try {
       const res = await this.fetchImpl(url, {

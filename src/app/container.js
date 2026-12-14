@@ -420,6 +420,8 @@ export function createContainer(config, overrides = {}) {
     anchorTracker: replyAnchorTracker,
     health,
     modelRouter,
+    sessionStore,
+    onRelayEnd: (key) => inboundFlow.resumePending(key),
     sessionSendQueue,
     handoffCoordinator,
   });

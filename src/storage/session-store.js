@@ -193,13 +193,14 @@ export class SessionStore {
     return Boolean(active && !active.controller.signal.aborted);
   }
 
-  beginExecution(executionKey, { controller, source, correlationId, sessionKey }) {
+  beginExecution(executionKey, { controller, source, correlationId, sessionKey, wake }) {
     this.activeExecutions.set(executionKey, {
       controller,
       source: source ?? 'direct',
       correlationId: correlationId ?? null,
       /** 该在途轮的模型会话键（redirect 目标），与 modelRequest.sessionKey 同源 */
       sessionKey: sessionKey ?? null,
+      ...(wake ? { wake } : {}),
       startedAt: this.now(),
     });
   }
@@ -207,7 +208,12 @@ export class SessionStore {
   /** 只有当前登记的 controller 才允许清理，避免误删后来者 */
   endExecution(executionKey, controller) {
     const active = this.activeExecutions.get(executionKey);
-    if (active && active.controller === controller) this.activeExecutions.delete(executionKey);
+    if (!active || active.controller !== controller) return;
+    this.activeExecutions.delete(executionKey);
+    // 超时从交还会话起算，避免巡检抢在防抖定时器之前丢掉排队消息。
+    if (active.wake || active.waitingForOutput) {
+      for (const item of this.pendingBuffers.get(executionKey)?.pending ?? []) item.queuedAt = this.now();
+    }
   }
 
   /**
@@ -273,8 +279,10 @@ export class SessionStore {
     const expired = [];
     if (!(Number(maxAgeMs) > 0)) return expired;
     const cutoff = now - maxAgeMs;
-    for (const buf of this.pendingBuffers.values()) {
-      if (!buf.pending.length) continue;
+    for (const [key, buf] of this.pendingBuffers) {
+      // 唤醒轮可能长时间运行工具，真实入站必须等到它交还会话。
+      const active = this.getActive(key);
+      if (!buf.pending.length || active?.wake || active?.waitingForOutput) continue;
       const keep = [];
       for (const item of buf.pending) {
         if (item.queuedAt != null && item.queuedAt <= cutoff) expired.push(item);

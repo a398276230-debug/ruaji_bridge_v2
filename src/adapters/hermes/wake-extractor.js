@@ -26,7 +26,8 @@
  *        assistant 行**；等不到就交给兜底提示。谁来叫醒模型由编排层决定（见 wake-flow）。
  *
  * 因此这里的输出契约是：
- *   deliveries: { kind: 'wake' | 'fallback', rowId, anchorKey, stableKey, dedupKey, text, at }[]
+ *   deliveries: { kind: 'wake' | 'interim' | 'fallback', rowId, anchorKey, stableKey, dedupKey, text, at }[]
+ *     或 { kind: 'tool', rowId, anchorKey, turnKey, tool: { id, name }, at }，不含参数和结果。
  *     —— 内容永远只会是 assistant 的回复，或系统级兜底提示；内部 user 汇报行绝不出现。
  *        兜底提示也只对 Hermes 自己的 `[IMPORTANT: …]` 进程信封摘正文，
  *        委派完成信封 / 桥接自投递的提示词一律换成通用文案（见 isSummarizableNotice）。
@@ -225,15 +226,29 @@ export function renderFallbackNotice(noticeText, template, { summarize = true } 
   return String(template ?? '{notice}').replace('{notice}', summary).trim();
 }
 
+export const WAKE_REDIRECT_PREFIX = '【唤醒轮补充】';
+
+export function wakeToolKey(sessionId, turnKey, tool) {
+  return sessionId + '#tool#' + (tool.id || turnKey + '#' + tool.name);
+}
+
+function toolCallsOf(row) {
+  let calls = row.tool_calls;
+  if (typeof calls === 'string') {
+    try { calls = JSON.parse(calls); } catch { return []; }
+  }
+  return Array.isArray(calls) ? calls : [];
+}
+
 /**
  * 从一页 transcript 里切出待投递的分体通知。
  *
  * 游标语义（关键，勿改坏）：
  *   - 只处理 id > lastRowId 的行；
- *   - 未闭合的唤醒块（还没等到闭合的 user 行）默认**不投递**，并把 nextRowId 停在
- *     锚点行之前 —— 下一跳会重新读到它，等 assistant 回复落地后一起投递；
- *   - 调用方在确认该块已"稳定"（连续两跳内容不变）后传 emitOpenBlocks=true，
- *     此时闭合与否都投递，游标一次性推到最后一行；
+ *   - 工具阶段可以独立推送中间正文和进度，游标仍留在锚点之前；
+ *   - 未闭合的唤醒块（还没等到闭合的 user 行）默认不结算，nextRowId 停在
+ *     锚点行之前，下一跳会重新读到它；
+ *   - 调用方在确认该块已稳定后传 emitOpenBlocks=true，工具或补充阶段仍要等最终正文；
  *   - 超过 maxAgeMs 的旧通知只推进游标、不投递（防止重启后补发几小时前的结果）。
  *
  * @param {object[]} messages  GET /api/sessions/{id}/messages 的 data
@@ -246,7 +261,10 @@ export function renderFallbackNotice(noticeText, template, { summarize = true } 
  * @param {number} [opts.fallbackAfterMs=600000]
  * @param {string} [opts.fallbackNotice]
  * @returns {{
- *   deliveries: Array<{kind: string, rowId: number, anchorKey: string, stableKey: string, dedupKey: string, text: string, at: number}>,
+ *   deliveries: Array<
+ *     {kind: 'wake'|'interim'|'fallback', rowId: number, anchorKey: string, stableKey: string, dedupKey: string, text: string, at: number} |
+ *     {kind: 'tool', rowId: number, anchorKey: string, turnKey: string, tool: {id?: string, name: string}, at: number}
+ *   >,
  *   delegations: Array<{rowId: number, anchorKey: string, stableKey: string, text: string, at: number}>,
  *   nextRowId: number,
  *   openBlock: null | {anchorRowId: number, anchorKey: string, kind: string, partCount: number, at: number}
@@ -342,6 +360,25 @@ export function extractDetachedDeliveries(messages, opts = {}) {
     }
   };
 
+  // 中间正文与最终回复共用正文去重键，但不能提前结算整轮锚点。
+  const interim = (block) => {
+    block.inProgress = true;
+    const text = block.parts.splice(0).join('\n').trim();
+    if (!text || block.relayId || !fresh(block.at)) return;
+    const stageKey = stableKeyOf(block.notice) + '#interim#' + shortHash(text.replace(/\s+/g, ' '));
+    deliveries.push({ kind: 'interim', text, rowId: block.anchorRowId, at: block.at,
+      anchorKey: stageKey, stableKey: stageKey, dedupKey: dedupKeyOf(block.notice, text) });
+  };
+
+  // 同页可能包含多批调用。缺少调用 ID 时按名称匹配，优先保留带 ID 的记录。
+  const rememberTool = (block, id, name) => {
+    if (!name) return;
+    const tools = block.tools ??= [];
+    const existing = tools.find(tool => id && tool.id ? tool.id === id : tool.name === name);
+    if (!existing) tools.push({ id, name });
+    else if (id && !existing.id) existing.id = id;
+  };
+
   for (const row of rows) {
     const id = Number(row.id);
     lastRow = row;
@@ -349,6 +386,10 @@ export function extractDetachedDeliveries(messages, opts = {}) {
     const at = toEpochMs(row.timestamp);
 
     if (row.role === 'user') {
+      if (open && !open.relayId && (row.display_kind === 'steer' || contentOf(row).startsWith(WAKE_REDIRECT_PREFIX))) {
+        interim(open);
+        continue;
+      }
       const routedId = row.display_kind === 'routed_notification' ? row.display_metadata?.routed_event_id : null;
       const relayId = isDetachedAnchorRow(row) && /\(routed-ref:([a-f0-9]{64})\)$/.exec(contentOf(row))?.[1];
       if (open) {
@@ -357,7 +398,7 @@ export function extractDetachedDeliveries(messages, opts = {}) {
         // 推进了就会把新块整块跳过。
         // 例外：委派块被**另一条委派完成行**闭合、且没等到任何 assistant 行时，
         // 它的转述还没人管，补登记成待转述锚点（否则前一条会被静默丢掉）。
-        const unrelayed = open.kind === 'delegation' && open.parts.length === 0 && isDelegationRow(row);
+        const unrelayed = open.kind === 'delegation' && !open.inProgress && open.parts.length === 0 && isDelegationRow(row);
         flush(open, { fallbackAllowed: false });
         if (unrelayed) delegations.push(delegationOf(open.anchorRowId, open.notice, open.at));
         open = null;
@@ -395,8 +436,26 @@ export function extractDetachedDeliveries(messages, opts = {}) {
 
     if (row.role === 'assistant' && open) {
       const text = contentOf(row).trim();
-      if (text) open.parts.push(text);
-      continue; // 块内行不推进游标：整块要么一起投递，要么整块留在游标之后
+      const calls = toolCallsOf(row);
+      // 仅 assistant 可见正文进入 notice 管线。隐藏占位、内部信封和工具参数均不投递。
+      if (text && row.display_kind !== 'hidden' && row.display_kind !== INTERNAL_NOTIFICATION_DISPLAY_KIND
+          && row.display_kind !== DELEGATION_DISPLAY_KIND && row.display_kind !== 'routed_notification'
+          && !text.includes(DELEGATION_ENVELOPE_PREFIX) && !text.includes(NOTICE_ENVELOPE_PREFIX)
+          && !text.includes(WAKE_REDIRECT_PREFIX) && !text.includes('（内部机制提示') && !text.includes('（内部迟到回执转述）')) {
+        open.parts.push(text);
+        open.inProgress = false;
+      }
+      if (calls.length || row.finish_reason === 'tool_calls' || row.display_kind === 'interim') {
+        interim(open);
+        for (const call of calls) rememberTool(open, call?.id, call?.function?.name ?? call?.name);
+      }
+      continue;
+    }
+    if (row.role === 'tool' && open) {
+      interim(open);
+      // 某些 transcript 只留 tool 行。只读名称和调用 ID，不读取结果。
+      rememberTool(open, row.tool_call_id, row.tool_name);
+      continue;
     }
 
     // 其它行（tool / system）：块外的行可以安全推进游标
@@ -413,13 +472,21 @@ export function extractDetachedDeliveries(messages, opts = {}) {
     if (stale) {
       // 太旧了：既不投递也不等待，直接推到底（防重启后拿几小时前的块反复纠缠）
       consumed = lastRow ? Number(lastRow.id) : open.anchorRowId;
-    } else if (emitOpenBlocks && (hasText || fallbackDue)) {
+    } else if (emitOpenBlocks && !open.inProgress && (hasText || fallbackDue)) {
       // 块已稳定，或已经等到兜底时间：结算并一次性推到底
       flush(open, { fallbackAllowed: true });
       // 兜底提示投递后如果模型回复迟到，由 anchorKey 去重规则兜住（见 wake-flow）。
       consumed = lastRow ? Number(lastRow.id) : open.anchorRowId;
     } else {
       // 还没稳定 / 还没到兜底时间：留在游标之后，下一跳重读
+      // 已经有最终回复时不补发过时的“正在调用”。
+      if (open.inProgress && !open.relayId) {
+        const stableKey = stableKeyOf(open.notice);
+        for (const tool of open.tools ?? []) {
+          const anchorKey = wakeToolKey(sessionId, stableKey, tool);
+          deliveries.push({ kind: 'tool', tool, anchorKey, turnKey: stableKey, rowId: open.anchorRowId, at: open.at });
+        }
+      }
       openBlock = {
         anchorRowId: open.anchorRowId,
         anchorKey: anchorKeyOf(open.anchorRowId),
@@ -429,7 +496,7 @@ export function extractDetachedDeliveries(messages, opts = {}) {
       };
       // 委派完成行还在等模型转述：Hermes 自己不会为它起唤醒轮（见文件头），
       // 把锚点原样交出去，由编排层决定怎么叫醒模型。
-      if (open.kind === 'delegation' && !hasText) {
+      if (open.kind === 'delegation' && !hasText && !open.inProgress) {
         delegations.push(delegationOf(open.anchorRowId, open.notice, open.at));
       }
     }

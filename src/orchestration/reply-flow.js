@@ -78,10 +78,8 @@ export class ReplyFlow {
   /**
    * 单轮回复入口。
    *
-   * 先拿「会话级输出租约」再跑生成：本轮回复的**所有**分段（含 fastAck 确认语与
-   * 后置表情包）必须连续投递，绝不能被 WakeFlow 的后台完成通知插进中间（缺陷一）。
-   * 目标被别的 flow 占着时就在这里排队等它整轮发完；租约直到本轮消息全部投递
-   * 结算才释放（见 session-send-queue.js）。
+   * 生成和申请发送租约并行。所有出站（含确认语与表情包）共用同一个租约，
+   * 等上一轮全部发完再按顺序入队，等待期间仍可把用户输入送进模型。
    *
    * @param {object} params
    * @param {object} params.inbound
@@ -91,24 +89,31 @@ export class ReplyFlow {
    * @returns {Promise<{ status: string, segments: number, response: object|null }>}
    */
   async run(params) {
-    let lease = null;
-    if (this.outputQueue) {
-      const { inbound, signal } = params;
-      const laneKey = sendLaneKey({
-        type: inbound.messageType,
-        id: inbound.messageType === MESSAGE_TYPES.GROUP ? inbound.groupId : inbound.userId,
-      });
-      try {
-        lease = await this.outputQueue.acquire(laneKey, { owner: 'reply', signal });
-      } catch (err) {
-        // 等待期间被 /stop 打断：本轮不发送任何东西
-        if (err?.name === 'AbortError') return { status: 'preempted', segments: 0, response: null };
-        throw err;
-      }
+    const { inbound, signal } = params;
+    const output = {};
+    const laneKey = sendLaneKey({
+      type: inbound.messageType,
+      id: inbound.messageType === MESSAGE_TYPES.GROUP ? inbound.groupId : inbound.userId,
+    });
+    // 等待后台回传时，新补充若未能 redirect，应排队，不能打断已生成但尚未发送的回复。
+    const active = this.sessions?.getActive?.(inbound.executionKey);
+    if (active && active.controller.signal === signal && this.outputQueue?.isBusy?.(laneKey)) {
+      active.waitingForOutput = true;
     }
+    // 立刻接住等待期间的取消；未授予租约时绝不绕过车道直发。
+    output.ready = this.outputQueue?.acquire(laneKey, { owner: 'reply', signal }).then(
+      lease => { output.lease = lease; },
+      error => { output.error = error; },
+    );
     try {
-      return await this._runTurn({ ...params, lease });
+      const result = await this._runTurn({ ...params, output });
+      await output.ready;
+      if (output.error?.name === 'AbortError') return { status: 'preempted', segments: 0, response: null };
+      if (output.error) throw output.error;
+      return result;
     } finally {
+      await output.ready;
+      const lease = output.lease;
       if (lease) {
         try {
           await lease.release();
@@ -120,8 +125,7 @@ export class ReplyFlow {
     }
   }
 
-  /** 单轮回复的实际执行。`lease` 只在本轮内用于 _dispatch。 */
-  async _runTurn({ inbound, triggerType, contextBlocks, signal, lease }) {
+  async _runTurn({ inbound, triggerType, contextBlocks, signal, output }) {
     const affectionContext = this.contextFlow.getAffectionContext(inbound, triggerType);
 
     const systemText = renderSystemText({
@@ -184,13 +188,12 @@ export class ReplyFlow {
     /** queued 是同步计数（排队时 +1），segments 是异步计数（真正入发送队列时 +1）。
      *  非流式兜底必须看 queued，看 segments 会因为管线还没跑完而误判成 0。 */
     const state = {
-      /** 本轮输出租约（null = 未注入 SessionSendQueue，走旧的直接 enqueue） */
-      lease,
+      output,
       isFirst: true,
       queued: 0,
       segments: 0,
       suppressed: [],
-      chain: null,
+      chain: output.ready,
       /** 本轮已入队的可见分段（按顺序），用于识别流重启后的前缀重放 */
       emitted: [],
       /** >=0 表示正在重放 emitted 的前缀，指向下一个应匹配的下标；-1 = 不在重放 */
@@ -206,7 +209,11 @@ export class ReplyFlow {
         inbound,
         triggerType,
         signal,
-        enqueue: (m) => this._dispatch(state, m),
+        enqueue: (m) => {
+          state.chain = Promise.resolve(state.chain).then(() => {
+            if (!signal?.aborted) this._dispatch(state, m);
+          }).catch(() => this.log.warn('快速回执投递失败（已忽略）'));
+        },
       });
       // 确认语已经占掉了首段的 @，正文不必再 @ 一次
       if (acked) state.isFirst = false;
@@ -556,12 +563,9 @@ export class ReplyFlow {
    * 未注入 SessionSendQueue 时退回直接 enqueue（行为与旧版一致）。
    */
   _dispatch(state, outbound) {
-    const lease = state?.lease ?? null;
-    if (lease?.held) {
-      lease.enqueue(outbound);
-      return;
-    }
-    this.sender.enqueue(outbound);
+    if (state.output.error) return;
+    if (this.outputQueue) state.output.lease.enqueue(outbound);
+    else this.sender.enqueue(outbound);
   }
 
   /**
