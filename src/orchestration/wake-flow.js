@@ -41,7 +41,7 @@ import { createTransformContext, RESPONSE_NOTICE } from '../middleware/index.js'
 import { splitIntoSegments } from './sentence-splitter.js';
 import { sendLaneKey } from './session-send-queue.js';
 import { createToolProgressReporter } from './tool-progress.js';
-import { extractDetachedDeliveries, resolveSessionTarget, delegationRefOf, wakeToolKey } from '../adapters/hermes/wake-extractor.js';
+import { extractDetachedDeliveries, resolveSessionTarget, delegationRefOf, wakeToolKey, GENERIC_FALLBACK_SUMMARY } from '../adapters/hermes/wake-extractor.js';
 
 /** 连续两跳内容不变就认为"块已稳定"，可以投递未闭合的唤醒块 */
 const STABILITY_TICKS = 2;
@@ -128,10 +128,16 @@ export class WakeFlow {
     this.pendingBlocks = new Map();
     /** sessionId 集合：这一跳因目标被别的 flow 独占而未投递，需要下一跳重试 */
     this.deferred = new Set();
+    this.emptyRetries = new Map();
     /** sessionId -> {target, lineage, byId}：转述返回后待立即重读的会话 */
     this.pendingRechecks = new Map();
     this.lastErrorLoggedAt = 0;
     this.polling = false;
+  }
+
+  hasPendingWake(sessionId) {
+    return this.pendingBlocks.has(sessionId) || this.deferred.has(sessionId)
+      || [...this.relayState.values()].some(state => state.sessionId === sessionId && state.inFlight);
   }
 
   get enabled() {
@@ -234,6 +240,7 @@ export class WakeFlow {
         // 还没写进来（自投递唤醒轮的 user 行先落、assistant 行后落）。
         const pending = this.pendingBlocks.has(sessionId) || this.deferred.has(sessionId);
         const changed = !cursor || cursor.messageCount !== count;
+        if (!force && !changed && now < this.emptyRetries.get(sessionId)?.after) continue;
         const stale = !state || now - state.lastPollAt >= VERIFY_INTERVAL_MS;
         if (!force && !pending && !changed && !stale) continue;
 
@@ -309,6 +316,7 @@ export class WakeFlow {
       this.pendingBlocks.delete(id);
       this.pendingRechecks.delete(id);
       this.deferred.delete(id);
+      this.emptyRetries.delete(id);
     }
     if (!this.sessionState.get(sessionId)?.expired) this.log.info('静默封存：忽略旧会话唤醒回执', { sessionId });
     this.sessionState.set(sessionId, { lastPollAt: now, count, expired: true });
@@ -365,7 +373,7 @@ export class WakeFlow {
       emitOpenBlocks: true,
       fallbackAfterMs: 0,
     });
-    const handledKeys = [];
+    const handledKeys = extracted.answeredRouted.map(item => item.stableKey);
     for (const delivery of extracted.deliveries) {
       handledKeys.push(delivery.anchorKey, delivery.stableKey, delivery.dedupKey);
     }
@@ -430,6 +438,9 @@ export class WakeFlow {
     };
 
     const first = extractDetachedDeliveries(messages, { ...base, emitOpenBlocks: false });
+    for (const answered of first.answeredRouted) {
+      if (!this.cursors.isHandled(answered.stableKey)) this.cursors.markHandled(answered.stableKey);
+    }
     let deliveries = first.deliveries;
     let delegations = first.delegations;
     let nextRowId = first.nextRowId;
@@ -459,6 +470,15 @@ export class WakeFlow {
     for (const delegation of delegations) {
       if (delegation.routedId && (triedRouted || this.handoff?.isReplyBusy(target))) {
         pendingRelayRow = Math.min(pendingRelayRow, delegation.rowId);
+        continue;
+      }
+      const state = this.relayState.get(delegation.stableKey);
+      const exhausted = state && !state.inFlight && !state.done
+        && state.attempts >= (Number(this.config.wakeDelivery?.delegationRelay?.maxAttempts) || 3);
+      if (delegation.routedId && exhausted && !this.cursors.isHandled(delegation.stableKey)) {
+        // 耗尽转述重试也不把内部信封发给 QQ；兜底同样必须成功入队才销账。
+        deliveries.push({ ...delegation, kind: 'fallback', dedupKey: `routed-out:${delegation.routedId}`,
+          text: GENERIC_FALLBACK_SUMMARY });
         continue;
       }
       if (this._maybeRelayDelegation(delegation, target, { sessionId, now, expired, lineage: resolved, byId })) {
@@ -497,6 +517,12 @@ export class WakeFlow {
         });
         continue;
       }
+      const retry = this.emptyRetries.get(sessionId);
+      if (retry?.key === delivery.anchorKey && now < retry.after) {
+        deferred = true;
+        blocker = Math.min(blocker ?? Infinity, delivery.rowId);
+        break;
+      }
       try {
         if (delivery.kind === 'tool') {
           this._reportTool(sessionId, delivery.turnKey, target, { ...delivery.tool, status: 'running' }, expired);
@@ -507,8 +533,13 @@ export class WakeFlow {
           consumeExpired();
           return { delivered: delivered + Number(result.queued > 0) };
         }
-        if (result.deferred) {
-          // 目标正被主回复流独占：不插队（缺陷一），游标停在这条之前，下一跳再试
+        if (result.queued === 0) {
+          // 让位下一跳重试；管线持续为空则指数退避（最多一分钟），不销账、不越过锚点。
+          if (!result.deferred) {
+            const attempts = retry?.key === delivery.anchorKey ? retry.attempts + 1 : 1;
+            const delay = attempts === 1 ? 0 : Math.min(60000, 1000 * 2 ** (attempts - 2));
+            this.emptyRetries.set(sessionId, { key: delivery.anchorKey, attempts, after: now + delay });
+          }
           deferred = true;
           blocker = blocker == null ? delivery.rowId : Math.min(blocker, delivery.rowId);
           break;
@@ -516,6 +547,7 @@ export class WakeFlow {
         if (result.queued > 0) delivered += 1;
       } catch (err) {
         // 单个分体通知失败不拖垮整轮：游标停在它之前，下一跳重试（已投递的靠 anchorKey 去重）
+        deferred = true;
         blocker = blocker == null ? delivery.rowId : Math.min(blocker, delivery.rowId);
         this._noteError(`唤醒通知投递失败 ${sessionId}#${delivery.rowId}: ${err.message}`, now);
       }
@@ -523,6 +555,8 @@ export class WakeFlow {
 
     // 让位的会话必须下一跳继续重试（否则 message_count 不变就再也不读了）；
     // 顺手把"已稳定"状态留住，下一跳直接重新结算，不必再等两跳稳定性。
+    const retryKey = this.emptyRetries.get(sessionId)?.key;
+    if (retryKey && !deliveries.some(d => d.anchorKey === retryKey)) this.emptyRetries.delete(sessionId);
     if (deferred) {
       this.deferred.add(sessionId);
       if (first.openBlock) {
@@ -566,7 +600,10 @@ export class WakeFlow {
       if (!byId.has(sessionId)) this.pendingBlocks.delete(sessionId);
     }
     for (const sessionId of this.deferred) {
-      if (!byId.has(sessionId)) this.deferred.delete(sessionId);
+      if (!byId.has(sessionId)) {
+        this.deferred.delete(sessionId);
+        this.emptyRetries.delete(sessionId);
+      }
     }
     for (const sessionId of this.pendingRechecks.keys()) {
       if (!byId.has(sessionId)) this.pendingRechecks.delete(sessionId);
@@ -630,7 +667,7 @@ export class WakeFlow {
     if (this.cursors?.isHandled?.(key)) return false;
 
     const state = this.relayState.get(key);
-    if (state?.done) return false;
+    if (state?.done) return !!delegation.routedId;
     if (state?.inFlight) return true;
     const maxAttempts = Number(relay.maxAttempts) || 3;
     if (state && state.attempts >= maxAttempts) return false;
@@ -642,7 +679,7 @@ export class WakeFlow {
     if (graceMs > 0 && delegation.at > 0 && now - delegation.at < graceMs) return true;
 
     const sessionKey = target.messageType + '_' + target.id;
-    const currentId = this.model.getSessionId?.(sessionKey);
+    const currentId = this.model.getSessionId?.(sessionKey, now);
     const current = this.sessions && currentId && (currentId === sessionId || currentId === lineage?.actualId
       || currentId === byId?.get(sessionId)?._lineage_root_id);
     if (current && (this.sessions.isBusy(sessionKey) || this.sessions.getBuffer(sessionKey).pending.length
@@ -685,7 +722,7 @@ export class WakeFlow {
       // done：唤醒已成功，不再重复叫（提取器可能连续几跳都把同一个锚点报上来，
       // 例如两条委派完成行前后脚落地时前一条会被反复闭合）
       this.relayState.set(key, { attempts, lastAt: Date.now(), inFlight: false, done: true, sessionId });
-      if (delegation.routedId) this.cursors.markHandled(key);
+      // 生成完成不代表通知已入队。routed-ref 负责关联，持久销账只在投递成功后进行。
       this.health?.increment('wakeDelivery', 'delegationRelay');
       this.log.info('已为异步委派完成行叫醒模型转述', {
         sessionId,
@@ -854,8 +891,9 @@ export class WakeFlow {
         },
       });
       // 输出租约存在时必须经租约入队（同目标串行）；未注入时退回直接 enqueue
-      if (lease?.held) lease.enqueue(outbound);
-      else this.sender.enqueue(outbound);
+      if (this.sender.stopped || (lease && !lease.held)) break;
+      const accepted = lease ? lease.enqueue(outbound) : this.sender.enqueue(outbound);
+      if (accepted === false) break;
       queued += 1;
     }
 
@@ -871,19 +909,14 @@ export class WakeFlow {
       });
     }
 
+    if (!queued) return { queued: 0, deferred: false };
+    this.emptyRetries.delete(sessionId);
     this.cursors.markHandled(delivery.anchorKey);
     // 稳定键一并记上：
     //  - dedupKey 拦住改写后同正文的二次投递（本次事故的直接原因）
     //  - stableKey 拦住改写后同一个委派锚点再次叫醒模型
     for (const key of new Set([delivery.dedupKey, delivery.stableKey])) {
       if (key && key !== delivery.anchorKey) this.cursors.markHandled(key);
-    }
-    if (queued === 0) {
-      this.log.debug('唤醒通知处理后无可见文本，跳过投递', {
-        sessionId,
-        rowId: delivery.rowId,
-        kind: delivery.kind,
-      });
     }
     return { queued, deferred: false };
   }

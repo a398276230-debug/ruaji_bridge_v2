@@ -109,7 +109,22 @@ export class SendLease {
       this.txIds.add(txId);
       this.queue._track(txId, this);
     }
-    this.queue.sender.enqueue(outbound);
+    try {
+      const accepted = this.queue.sender.enqueue(outbound);
+      if (accepted !== false) return accepted;
+    } catch (error) {
+      this._untrackRejected(txId);
+      throw error;
+    }
+    this._untrackRejected(txId);
+    return false;
+  }
+
+  _untrackRejected(txId) {
+    this.enqueued -= 1;
+    if (!this.txIds.has(txId)) return;
+    this.queue.txIndex.delete(txId);
+    this._settle(txId);
   }
 
   /**

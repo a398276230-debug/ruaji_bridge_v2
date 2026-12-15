@@ -320,6 +320,8 @@ export function extractDetachedDeliveries(messages, opts = {}) {
   let open = null;
   let lastRow = null;
   const routed = new Map();
+  const answeredRouted = [];
+  let ordinaryTurn = false;
 
   const flush = (block, { fallbackAllowed }) => {
     const text = block.parts.join('\n').trim();
@@ -386,6 +388,7 @@ export function extractDetachedDeliveries(messages, opts = {}) {
     const at = toEpochMs(row.timestamp);
 
     if (row.role === 'user') {
+      ordinaryTurn = false;
       if (open && !open.relayId && (row.display_kind === 'steer' || contentOf(row).startsWith(WAKE_REDIRECT_PREFIX))) {
         interim(open);
         continue;
@@ -429,11 +432,22 @@ export function extractDetachedDeliveries(messages, opts = {}) {
         open = { anchorRowId: id, notice: contentOf(row), parts: [], at: source?.at ?? at, kind: 'notice', relayId };
         continue;
       }
+      // 迁入行只有在后续正常用户轮得到可见终答时才由主通道结算。
+      // 静默交接、仅写入用户提问、隐藏占位和工具中间态都不算。
+      const prompt = contentOf(row).trim();
+      ordinaryTurn = routed.size > 0 && !row.display_kind && !!prompt
+        && !prompt.endsWith('【内部交接资料结束】') && !prompt.startsWith(WAKE_REDIRECT_PREFIX);
       open = null;
       consumed = id;
       continue;
     }
 
+    if (row.role === 'assistant' && ordinaryTurn && !row.display_kind && contentOf(row).trim()
+        && !toolCallsOf(row).length && (!row.finish_reason || row.finish_reason === 'stop')) {
+      answeredRouted.push(...routed.values());
+      routed.clear();
+      ordinaryTurn = false;
+    }
     if (row.role === 'assistant' && open) {
       const text = contentOf(row).trim();
       const calls = toolCallsOf(row);
@@ -503,5 +517,5 @@ export function extractDetachedDeliveries(messages, opts = {}) {
   }
 
   delegations.push(...routed.values());
-  return { deliveries, delegations, nextRowId: consumed, openBlock };
+  return { deliveries, delegations, answeredRouted, nextRowId: consumed, openBlock };
 }
