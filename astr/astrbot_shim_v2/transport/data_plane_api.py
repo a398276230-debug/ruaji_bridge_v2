@@ -138,7 +138,8 @@ class _DataPlane:
 
     async def _dispatch_message(self, event, result):
         layer = self.runtime.layer
-        layer.events.remember(event)
+        # A Bridge broadcast is not evidence of an ignored message. Only the
+        # decision provider can add probability/AI-filtered rows to its window.
         reports = await layer.events.reported(event, EventType.AdapterMessageEvent)
         result['dispatched'].extend(layer.events.grouped(reports))
         result.update(commandResults=len(event.result_history), **replies(event))

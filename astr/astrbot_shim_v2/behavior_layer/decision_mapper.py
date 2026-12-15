@@ -45,6 +45,8 @@ class DecisionMapper:
                         if 'outputs' in step:
                             values.update(zip(step['outputs'], value, strict=True))
                         if 'require' in step and not values[step['require']]:
+                            if step.get('cache_ignored'):
+                                self.mapper.remember(event, payload.get('content'))
                             return answer('ignore', step['method'], wireReason=step.get('reason'),
                                           detail=step.get('detail', {}))
                         for flag in step.get('direct_if', []):

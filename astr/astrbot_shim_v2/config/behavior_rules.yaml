@@ -1,6 +1,6 @@
 version: 2
 defaults:
-  group_window_size: 20
+  group_window_size: 10
   context_stage_order: 50
   context_slot: extra
   allow_proactive_send: true
@@ -74,9 +74,11 @@ plugin_profiles:
             is_at_message: '@ 机器人直接回复'
             has_trigger_keyword: '命中关键词「{matched_trigger_keyword}」直接回复'
         - method: _check_probability
+          cache_ignored: true
           require: result
           reason: 未通过 GCP 读空气概率筛选
         - method: _check_ai_decision
+          cache_ignored: true
           require: result
           reason: GCP 决策 AI 判定本次不回复
     managed_web_server:

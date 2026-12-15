@@ -1,6 +1,7 @@
 """Bidirectional bridge events, using the SDK's filters, waiter and segment codecs."""
 from collections import OrderedDict, deque
 from contextvars import ContextVar
+from datetime import datetime
 from types import SimpleNamespace
 from time import monotonic
 
@@ -58,8 +59,9 @@ class EventMapper(EventExecutor):
         WakingStage(self.context.get_config(event.unified_msg_origin)).process(event)
         return event
 
-    def remember(self, event):
-        if not event.is_group_chat() or not event.message_str:
+    def remember(self, event, content=None):
+        text = (content if isinstance(content, str) and content else event.message_str).strip()
+        if not event.is_group_chat() or not text or text == '@某人':
             return
         limit = self.rules.defaults.get('group_window_size', 0)
         if not limit:
@@ -69,14 +71,23 @@ class EventMapper(EventExecutor):
         self.windows.move_to_end(key)
         if len(self.windows) > 512:
             self.windows.popitem(last=False)
-        rows[event.get_message_id() or str(event.created_at)] = (
-            f'{event.get_sender_name()}: {event.message_str[:2000]}')
+        timestamp = event.message_obj.timestamp
+        try:
+            when = datetime.fromtimestamp(timestamp / 1000 if timestamp > 1e12 else timestamp)
+            stamp = when.strftime(f"%Y-%m-%d 周{'一二三四五六日'[when.weekday()]} %H:%M:%S")
+        except (ValueError, OSError, OverflowError):
+            stamp = str(timestamp)
+        sender = event.get_sender_id()
+        prefix = f"[时间:{stamp}] {event.get_sender_name() or '群友'}(ID:{sender}): "
+        rows[event.get_message_id() or str(event.created_at)] = (sender, text[:2000], prefix)
         while len(rows) > limit:
             rows.popitem(last=False)
 
     def recent(self, event):
         rows = self.windows.get(event.unified_msg_origin, {})
-        return '\n'.join(text for key, text in rows.items() if key != event.get_message_id())
+        return '\n'.join(prefix + text for key, (sender, text, prefix) in rows.items()
+                         if key != event.get_message_id()
+                         and (sender != event.get_sender_id() or text != event.message_str.strip()))
 
     @staticmethod
     def serialize(kind, event):
