@@ -1,7 +1,8 @@
 """Offline migration of an old data/plugin_data tree into a new data directory.
 
 Use a quiescent snapshot. No host configuration, environment bindings, SQLite
-connections or plugins are needed. The shared lorebooks.db stays in place.
+connections or plugins are needed. Use --include-lorebooks for an isolated
+snapshot (including its WAL); default migrations leave the shared DB in place.
 """
 from __future__ import annotations
 
@@ -89,7 +90,7 @@ def _check_plugin_config(raw: bytes) -> None:
         raise MigrationError('invalid plugin configuration') from None
 
 
-def _manifest(root: Path) -> Manifest:
+def _manifest(root: Path, *, lorebooks=False) -> Manifest:
     try:
         root_info = _stat(root)
     except FileNotFoundError:
@@ -100,8 +101,12 @@ def _manifest(root: Path) -> Manifest:
 
     def visit(directory: Path) -> None:
         for path in directory.iterdir():
+            if lorebooks and path.name not in ('lorebooks.db', 'lorebooks.db-wal'):
+                continue
             relative = path.relative_to(root)
             info = _stat(path)
+            if lorebooks and not stat.S_ISREG(info.st_mode):
+                raise MigrationError('invalid lorebook database')
             if stat.S_ISDIR(info.st_mode):
                 result[relative] = None
                 visit(path)
@@ -122,10 +127,27 @@ def _manifest(root: Path) -> Manifest:
             result[relative] = (info.st_size, digest)
 
     visit(root)
+    if lorebooks and (Path('lorebooks.db') not in result or (root / 'lorebooks.db-journal').exists()):
+        raise MigrationError('a quiescent lorebooks.db snapshot is required')
     return result
 
 
-def _plan(source: Manifest) -> tuple[Manifest, dict[Path, Path], int]:
+def _empty_attention_shadow(root: Path) -> bool:
+    # Legacy GCP could create a bucket for each chat without ever adding a user.
+    # Never discard a nonempty bucket or prefer a malformed canonical file.
+    def buckets(path):
+        data = json.loads(path.read_text('utf-8-sig'))
+        return isinstance(data, dict) and all(isinstance(v, dict) for v in data.values()), data
+
+    try:
+        valid, old = buckets(root / 'attention_data.json')
+        canonical, _ = buckets(root / GCP / 'attention_data.json')
+        return valid and not any(old.values()) and canonical
+    except (ValueError, RecursionError):
+        return False
+
+
+def _plan(source: Manifest, root: Path) -> tuple[Manifest, dict[Path, Path], int]:
     expected: Manifest = {}
     files = {}
     relocated = 0
@@ -137,6 +159,9 @@ def _plan(source: Manifest) -> tuple[Manifest, dict[Path, Path], int]:
             if len(relative.parts) == 1 and (relative.name == 'chat_history') != (signature is None):
                 raise MigrationError('invalid scattered GCP data type')
             destination = GCP / relative
+            if (relative == Path('attention_data.json') and source.get(destination) is not None
+                    and signature != source[destination] and _empty_attention_shadow(root)):
+                continue
             expected.setdefault(Path(GCP), None)
             relocated += int(signature is not None)
         if expected.setdefault(destination, signature) != signature:
@@ -146,20 +171,22 @@ def _plan(source: Manifest) -> tuple[Manifest, dict[Path, Path], int]:
     return expected, files, relocated
 
 
-def migrate(source_data: str | Path, target_data: str | Path, *, dry_run: bool = False) -> dict:
+def migrate(source_data: str | Path, target_data: str | Path, *, dry_run: bool = False,
+            include_lorebooks: bool = False) -> dict:
     """Check both data roots, then optionally publish a verified fresh directory."""
     source = Path(os.path.abspath(source_data))
     target = Path(os.path.abspath(target_data))
     publish = _check_roots(source, target)
     plugins = source / 'plugin_data'
     original = _manifest(plugins)
-    expected, files, relocated = _plan(original)
+    expected, files, relocated = _plan(original, plugins)
+    shared = _manifest(source, lorebooks=True) if include_lorebooks else {}
     settings = GlobalSettings()
     settings.paths.data_dir = target
     projection = json.dumps(settings.project(), ensure_ascii=False, indent=2).encode('utf-8')
     report = {
-        'ok': True, 'dry_run': dry_run, 'files': len(files),
-        'bytes': sum(entry[0] for entry in expected.values() if entry is not None),
+        'ok': True, 'dry_run': dry_run, 'files': len(files) + len(shared),
+        'bytes': sum(entry[0] for tree in (expected, shared) for entry in tree.values() if entry is not None),
         'gcp_relocated': relocated, 'verified': False,
     }
     if dry_run:
@@ -176,11 +203,15 @@ def migrate(source_data: str | Path, target_data: str | Path, *, dry_run: bool =
                 (output / relative).mkdir(parents=True, exist_ok=True)
         for destination, relative in files.items():
             shutil.copyfile(plugins / relative, output / destination)
+        for relative in shared:
+            shutil.copyfile(source / relative, data / relative)
+        if shared and _manifest(data, lorebooks=True) != shared:
+            raise MigrationError('copy verification failed')
         config = data / 'cmd_config.json'
         config.write_bytes(projection)
         if config.read_bytes() != projection or _manifest(output) != expected:
             raise MigrationError('copy verification failed')
-        if _manifest(plugins) != original:
+        if _manifest(plugins) != original or (shared and _manifest(source, lorebooks=True) != shared):
             raise MigrationError('source changed during migration')
         if _check_roots(source, target) != publish:
             raise MigrationError('destination changed during migration')
@@ -194,9 +225,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--source-data', '--source', required=True, help='offline source data directory')
     parser.add_argument('--target-data', '--target', required=True, help='new data directory (must not exist)')
     parser.add_argument('--dry-run', action='store_true', help='hash and check the plan without writing')
+    parser.add_argument('--include-lorebooks', action='store_true', help='also snapshot lorebooks.db and its WAL')
     args = parser.parse_args(argv)
     try:
-        report = migrate(args.source_data, args.target_data, dry_run=args.dry_run)
+        report = migrate(args.source_data, args.target_data, dry_run=args.dry_run,
+                         include_lorebooks=args.include_lorebooks)
     except (MigrationError, OSError) as exc:
         message = str(exc) if isinstance(exc, MigrationError) else 'filesystem operation failed'
         print(json.dumps({'ok': False, 'error': message}), file=sys.stderr)
