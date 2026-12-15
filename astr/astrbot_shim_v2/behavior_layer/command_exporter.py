@@ -72,7 +72,7 @@ class CommandExporter:
     async def invoke(self, event, handler, package):
         f = command_filter(handler)
         if not self.mapper.rules.allows(package, E.AdapterMessageEvent, event, command=bool(f)):
-            return
+            return False
         if not f:
             return await EventExecutor._invoke(self.mapper, event, E.AdapterMessageEvent, handler, (), {})
         prefix = event.get_extra('command_prefix')
@@ -104,6 +104,7 @@ class CommandExporter:
             return
         async for _ in call_handler(event, handler.handler, *bound.args[1:], **bound.kwargs):
             pass
+        return True
 
     async def check_reply_gate(self, payload):
         event = self.mapper.build(payload)

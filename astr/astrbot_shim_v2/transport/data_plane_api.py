@@ -139,8 +139,9 @@ class _DataPlane:
     async def _dispatch_message(self, event, result):
         layer = self.runtime.layer
         layer.events.remember(event)
-        await layer.events.dispatch(event, EventType.AdapterMessageEvent)
-        result.update(dispatched=True, commandResults=len(event.result_history), **replies(event))
+        reports = await layer.events.reported(event, EventType.AdapterMessageEvent)
+        result['dispatched'].extend(layer.events.grouped(reports))
+        result.update(commandResults=len(event.result_history), **replies(event))
         return result
 
     async def _command_once(self, event, msg, result):
@@ -207,7 +208,7 @@ class _DataPlane:
             name = 'llm.response'
         if name not in ('message.received', 'llm.response', 'message.sent'):
             fail(400, 'unknown_event', '不支持此事件')
-        result = dict(ok=True, event=name, dispatched=False, commandResults=0, reply=None, replySegments=[])
+        result = dict(ok=True, event=name, dispatched=[], commandResults=0, reply=None, replySegments=[])
         msg = _message(data)
         if (msg.get('origin') == 'shim' or msg.get('selfGenerated') or
                 (name == 'message.sent' and msg.get('status', 'success') != 'success')):
@@ -226,11 +227,16 @@ class _DataPlane:
             if 'userText' in msg:
                 msg.update(text=msg['userText'] or '', content=msg['userText'] or '', segments=[])
         event = _build(layer, msg)
-        result.update(sessionId=event.session.to_session_id(), messageId=event.get_message_id())
+        result.update(sessionId=event.get_session_id(), messageId=event.get_message_id())
         if name == 'message.received':
             if execute and not event.get_extra('command_prefix'):
                 fail(400, 'invalid_command', '当前会话未启用该命令前缀')
+            start = monotonic()
             await self.lore.record_inbound(_lore_message(event, msg))
+            if not self.runtime.manager.loaded:
+                # Even a standalone World Info host has one real inbound consumer.
+                result['dispatched'] = layer.events.grouped([dict(plugin='lorebook', handler='record_inbound',
+                                                                  ok=True, elapsedMs=_elapsed(start))])
             # InboundFlow broadcasts the flat summary BEFORE CommandFlow checks
             # permissions and sends the full inbound (flags + segments) for execution.
             if (not execute and 'isAtOthers' in data and 'flags' not in data and
@@ -242,7 +248,6 @@ class _DataPlane:
         if name == 'llm.response':
             mid = msg.get('txId') or msg.get('responseId') or event.get_message_id()
             await self.lore.record_assistant(_lore_message(event, msg), completion, mid)
-        result.update(dispatched=True)
         result.update(await layer.handle(name, msg))
         return result
 
@@ -253,9 +258,11 @@ class _DataPlane:
         msg = _message(data)
         event = _build(self.runtime.layer, msg)
         result = await self.runtime.layer.handle('decision.group_reply', msg)
+        if reason := result.pop('wireReason', None):
+            result['reason'] = reason
         result.setdefault('detail', {})
         result.setdefault('probability', result['detail'].get('probability'))
-        result.setdefault('sessionId', event.session.to_session_id())
+        result.setdefault('sessionId', event.get_session_id())
         return result
 
     async def enrich(self, data):
@@ -336,6 +343,21 @@ class _DataPlane:
         result.setdefault('reports', [])
         return result
 
+    async def overview(self, request):
+        data = self.runtime.overview()
+        rows = self.runtime.plugins()['plugins']
+        return web.json_response(dict(ok=True, host=dict(**data['shim'], defaultModel=data['defaults']['chatModel']),
+            plugins=dict(mounted=data['counts']['pluginsActive'], details={
+                self.runtime.layer.rules.profile(p['id']).get('wire_name', p['id']):
+                dict(version=p['version'], status=p['state'], initialized=p['initialized']) for p in rows}),
+            counts=data['counts']))
+
+    async def pages(self, request):
+        pages = [dict(id=p['id'], title=page['title'], url=page['url'], description=p['description'],
+                      enabled=True, port=0, category='plugin', icon='plug')
+                 for p in self.runtime.plugins()['plugins'] for page in p['webPages']]
+        return web.json_response(dict(ok=True, pages=pages))
+
     async def commands(self, request):
         return web.json_response(dict(ok=True, commands=self.runtime.layer.commands.list_commands()))
 
@@ -376,7 +398,8 @@ class _DataPlane:
 
 def register(app, runtime):
     api = _DataPlane(runtime, _mount_lorebook(app, runtime))
-    app.add_routes([web.get('/health', api.health), web.get('/api/v1/tools', api.tools),
+    app.add_routes([web.get('/api/v1/overview', api.overview), web.get('/api/v1/plugins/pages', api.pages),
+                    web.get('/health', api.health), web.get('/api/v1/tools', api.tools),
                     web.get('/api/v1/commands', api.commands)])
 
     def post(path, action, timeout='event_timeout_ms'):

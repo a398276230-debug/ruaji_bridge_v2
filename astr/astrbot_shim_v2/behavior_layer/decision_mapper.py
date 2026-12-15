@@ -45,10 +45,15 @@ class DecisionMapper:
                         if 'outputs' in step:
                             values.update(zip(step['outputs'], value, strict=True))
                         if 'require' in step and not values[step['require']]:
-                            return answer('ignore', step['method'])
-                        if any(values[k] for k in step.get('direct_if', [])):
-                            return answer('direct', step['method'])
-                    return answer('auto', key)
+                            return answer('ignore', step['method'], wireReason=step.get('reason'),
+                                          detail=step.get('detail', {}))
+                        for flag in step.get('direct_if', []):
+                            if values[flag]:
+                                reason = step.get('direct_reasons', {}).get(flag, step['method'])
+                                for field in step.get('outputs', []):
+                                    reason = reason.replace('{' + field + '}', str(values[field]))
+                                return answer('direct', step['method'], wireReason=reason)
+                    return answer('auto', key, wireReason=spec.get('auto_reason'))
             except Exception as exc:
                 self.mapper.errors.append((key, type(exc).__name__))
         return answer('direct' if wake else 'ignore', 'waking')

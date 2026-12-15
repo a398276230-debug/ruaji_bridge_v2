@@ -442,6 +442,10 @@ class FaissVecDB(BaseVecDB):
         rerank: bool = False,
         metadata_filters: dict | None = None,
     ) -> list[Result]:
+        # An unavailable dense route contributes no candidates to hybrid search.
+        # Writes still require a real embedding; never fabricate a zero vector.
+        if self.embedding_provider is None or not getattr(self.embedding_provider, 'available', True):
+            return []
         embedding = await self.embedding_provider.get_embedding(query)
         scores, indices = await self.embedding_storage.search(
             vector=np.asarray(embedding, dtype="float32"),

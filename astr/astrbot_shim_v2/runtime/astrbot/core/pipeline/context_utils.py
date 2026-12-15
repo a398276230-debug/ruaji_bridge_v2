@@ -116,6 +116,7 @@ class EventExecutor:
             async for item in _outputs(fn(*params, **kwargs)):
                 if isinstance(item, MessageChain) and hasattr(event, 'set_result'):
                     event.set_result(item)
+        return True  # Distinguish execution from a filter miss for dispatch observers.
 
     async def dispatch(self, event: Any, hook_type: EventType, *args, **kwargs) -> bool:
         if hook_type is EventType.AdapterMessageEvent:

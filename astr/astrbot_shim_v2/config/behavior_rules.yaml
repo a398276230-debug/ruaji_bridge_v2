@@ -21,14 +21,23 @@ plugin_profiles:
   astrbot_plugin_livingmemory:
     context_stage_order: 10
     ready_attribute: event_handler
+    wire_name: living_memory
+    graph_tool: query_knowledge_graph
+    emit_guarded_context: true
+    mcp_recall: recall_long_term_memory
+    embedding_write_tools: [memorize_long_term_memory]
+    json_tools: [recall_long_term_memory, memorize_long_term_memory]
+    emit_empty_context: true
     config_policy_locks:
       access_control.owner_ids: '${global.identity.owner_id}'
+      agent_tools.enable_memorize_tool: true
     tool_aliases:
       recall_long_term_memory: recall_long_term_memory
       memorize_long_term_memory: memorize_long_term_memory
   astrbot_plugin_Favour_Ultra:
     context_stage_order: 15
     ready_attribute: db_manager._initialized
+    wire_name: favour_ultra
     reply_preflight_method: check_reply_gate
     final_pass_only: true
     storage_guardian:
@@ -41,28 +50,33 @@ plugin_profiles:
     context_slot: recent
     context_dedupe_key: recent-group-context
     adapter_message_filter: commands_only
-    request_extras:
-      _group_chat_plus_request: true
-      _group_chat_plus_current_message: '$text'
-      _group_chat_plus_prompt: '$prompt'
-      _group_chat_plus_contexts: '$contexts'
-      _group_chat_plus_system_prompt: '$recent'
-      _group_chat_plus_image_urls: '$image_urls'
-      _group_chat_plus_enable_tools_reminder: true
+    wire_name: group_chat_plus
+    # Bridge owns the generation. Do not impersonate a plugin-originated LLM
+    # request: it rewrites the whole prompt and appends the tool manifest.
+    recent_context_fallback: true
+    emit_empty_context: true
     decision_provider:
       enabled: true
       priority: 10
+      auto_reason: GCP 读空气判定主动接话
       steps:
         - method: _perform_initial_checks
           outputs: [proceed, platform_name, is_private, chat_id]
           require: proceed
+          reason: GCP 初始检查未通过（群未启用/黑名单词/非群聊）
+          detail: {stage: initial_checks, enabled: false}
         - method: _check_message_triggers
           outputs: [is_at_message, has_trigger_keyword, matched_trigger_keyword]
           direct_if: [is_at_message, has_trigger_keyword]
+          direct_reasons:
+            is_at_message: '@ 机器人直接回复'
+            has_trigger_keyword: '命中关键词「{matched_trigger_keyword}」直接回复'
         - method: _check_probability
           require: result
+          reason: 未通过 GCP 读空气概率筛选
         - method: _check_ai_decision
           require: result
+          reason: GCP 决策 AI 判定本次不回复
     managed_web_server:
       enabled: false  # Explicit opt-in after cutover. The plugin can also start its own server.
       class_entry: astrbot_plugin_group_chat_plus.web.server:WebPanelServer

@@ -2,6 +2,7 @@
 from collections import OrderedDict, deque
 from contextvars import ContextVar
 from types import SimpleNamespace
+from time import monotonic
 
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.astr_agent_context import AstrAgentContext
@@ -94,6 +95,26 @@ class EventMapper(EventExecutor):
         finally:
             startup.reset(token)
 
+    async def reported(self, event, kind, *args):
+        # Bound to the event, never the shared mapper (concurrent HTTP requests).
+        reports = []
+        event._dispatch_report = (kind, reports)
+        try:
+            await self.dispatch(event, kind, *args)
+        finally:
+            del event._dispatch_report
+        return reports
+
+    @staticmethod
+    def grouped(reports):
+        groups = {}
+        for report in reports:
+            name = report['plugin']
+            row = groups.setdefault(name, dict(plugin=name, handlers=0, reports=[]))
+            row['handlers'] += 1
+            row['reports'].append(report)
+        return list(groups.values())
+
     async def _invoke(self, event, hook_type, handler, args, kwargs):
         package = handler.handler_module_path.partition('.')[0]
         if package not in self.manager.loaded:
@@ -101,11 +122,29 @@ class EventMapper(EventExecutor):
         if hook_type is E.OnCallingFuncToolEvent and any(
                 handler.handler == t['handler'] for t in llm_tools.values()):
             return  # @llm_tool also registers a hook, never execute it as an observer.
-        with self.manager.scope(package):
-            if hook_type is E.AdapterMessageEvent and self.commands:
-                return await self.commands.invoke(event, handler, package)
-            if self.rules.allows(package, hook_type, event):
-                await super()._invoke(event, hook_type, handler, args, kwargs)
+        commands = hook_type is E.AdapterMessageEvent and self.commands
+        if not commands and not self.rules.allows(package, hook_type, event):
+            return
+        kind, reports = getattr(event, '_dispatch_report', (None, None))
+        start = monotonic()
+        executed = failed = False
+        try:
+            with self.manager.scope(package):
+                if commands:
+                    executed = await self.commands.invoke(event, handler, package)
+                else:
+                    executed = await super()._invoke(event, hook_type, handler, args, kwargs)
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if kind is hook_type and (executed or failed or (commands and executed is not False)):
+                name = self.rules.profile(package).get('wire_name', package)
+                report = dict(plugin=name, handler=handler.handler_name, ok=not failed,
+                              elapsedMs=round((monotonic() - start) * 1000, 2))
+                if not executed and not failed:
+                    report['skipped'] = True
+                reports.append(report)
 
     async def _report(self, event, handler, exc):
         self.errors.append((handler.handler_full_name, type(exc).__name__))
@@ -126,7 +165,7 @@ class EventMapper(EventExecutor):
             self.remember(event)
         if kind is E.OnLLMResponseEvent:
             response = LLMResponse(completion_text=data.get('completionText', data.get('text', '')))
-            await self.dispatch(event, kind, response)
+            reports = await self.reported(event, kind, response)
             await self.dispatch(event, E.OnAgentDoneEvent, wrapper(self.context, event))
             for package, item in list(self.manager.loaded.items()):
                 if not self.rules.allows(package, kind, event):
@@ -134,14 +173,14 @@ class EventMapper(EventExecutor):
                 for method in self.rules.profile(package).get('post_response_hooks', []):
                     with self.manager.scope(package):
                         await getattr(item.instance, method)(event, response)
-            return {'ok': True, 'completionText': response.completion_text}
+            return dict(ok=True, completionText=response.completion_text, dispatched=self.grouped(reports))
         if kind in (E.OnDecoratingResultEvent, E.OnAfterMessageSentEvent):
             text = data.get('text', data.get('content', ''))
             event.set_result(event.llm_result(text).continue_event())
-            await self.dispatch(event, kind)
+            reports = await self.reported(event, kind)
             result = event.get_result()
             return dict(ok=True, text=result.get_plain_text() if result else '', originalText=text,
-                        blocked=event.is_stopped() or not result)
+                        reports=reports, dispatched=self.grouped(reports), blocked=event.is_stopped() or not result)
         if kind in (E.OnAgentBeginEvent, E.OnAgentDoneEvent) and not args:
             args = (wrapper(self.context, event),)
         await self.dispatch(event, kind, *args)

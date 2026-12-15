@@ -180,6 +180,10 @@ class Chat(_Binding, Provider):
 
 
 class Embedding(_Binding, EmbeddingProvider):
+    @property
+    def available(self):
+        return not self._pool.offline
+
     def get_dim(self) -> int:
         return self._config.embedding_dim
 

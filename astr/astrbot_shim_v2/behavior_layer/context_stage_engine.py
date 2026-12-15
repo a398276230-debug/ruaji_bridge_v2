@@ -69,9 +69,15 @@ class ContextStageEngine:
         stages = {}
         for handler in self.mapper.registry.get_handlers_by_event_type(E.OnLLMRequestEvent):
             key = handler.handler_module_path.partition('.')[0]
-            if key in self.mapper.manager.loaded and self.rules.allows(key, E.OnLLMRequestEvent, event):
-                order = self.rules.profile(key).get('context_stage_order', 50)
-                stages.setdefault(order, {}).setdefault(key, []).append(handler)
+            if key not in self.mapper.manager.loaded:
+                continue
+            profile = self.rules.profile(key)
+            allowed = self.rules.allows(key, E.OnLLMRequestEvent, event)
+            if allowed or profile.get('emit_guarded_context'):
+                order = profile.get('context_stage_order', 50)
+                handlers = stages.setdefault(order, {}).setdefault(key, [])
+                if allowed:
+                    handlers.append(handler)
         recent = payload.get('recentContext') or self.mapper.recent(event)
         for order, group in sorted(stages.items()):
             runs = await asyncio.gather(*(self._run(k, hs, event, req, recent)
@@ -100,9 +106,12 @@ class ContextStageEngine:
                         parts.extend(str(v.get('content', '') if isinstance(v, dict) else getattr(v, 'text', v))
                                      for v in extra)
                     setattr(req, field, getattr(req, field) + extra)
-                if parts:
+                if not parts and recent and profile.get('recent_context_fallback'):
+                    parts.append(recent)
+                if parts or profile.get('emit_empty_context'):
                     text = '\n'.join(parts)
-                    result['blocks'].append(dict(source=key, pluginId=key, slot=profile.get('context_slot', 'extra'),
+                    result['blocks'].append(dict(source=profile.get('wire_name', key), pluginId=key,
+                        slot=profile.get('context_slot', 'extra'), tokensEstimate=len(text) // 3,
                         dedupeKey=profile.get('context_dedupe_key', key), text=text, content=text, priority=order))
         await self.mapper.dispatch(event, E.OnAgentBeginEvent, wrapper(self.mapper.context, event))
         result.update(systemPrompt=req.system_prompt, prompt=req.prompt, contexts=req.contexts,
