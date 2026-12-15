@@ -121,7 +121,8 @@ class ToolBridge:
                     result = json.loads(result)
                     if result.get('error'):
                         result['ok'] = False
-                    if self.context.provider_manager.offline:
+                    pool = self.context.provider_manager
+                    if pool.offline or not pool.get_all_embedding_providers():
                         result.update(degraded=True, reason='embedding_unavailable')
                 return result
         finally:

@@ -28,6 +28,7 @@ class PluginLifecycleManager:
         self.timeout = timeout
         self.readiness = readiness or {}
         self.listeners = []
+        self.embedding_tasks = {}
         self.states, self.errors, self.loaded, self.tasks = {}, {}, {}, {}
         self.lock = asyncio.Lock()
         self._factory = None
@@ -71,6 +72,12 @@ class PluginLifecycleManager:
                 bucket = self.tasks[owner]
                 bucket.add(task)
                 task.add_done_callback(bucket.discard)
+                # Opted-in background rebuilds must not take a storage lock and retry
+                # for minutes when this host has no usable dense provider.
+                if getattr(coro, '__qualname__', '') in self.embedding_tasks.get(owner, ()):
+                    pool = self.context.provider_manager
+                    if pool.offline or not pool.get_all_embedding_providers():
+                        task.cancel()
             return task
 
         self._factory = factory

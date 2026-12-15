@@ -4,8 +4,14 @@ from pathlib import Path
 
 import yaml
 from astrbot.core.star.star_handler import EventType
+from astrbot.core.provider.provider import EmbeddingProvider
 
 DEFAULT_RULES = Path(__file__).resolve().parents[1] / 'config/behavior_rules.yaml'
+
+
+class IndexOnlyEmbedding(EmbeddingProvider):
+    """SDK handle for opening existing indices; no transport and no synthetic vectors."""
+    available = False
 
 
 class ScopeGuard:
@@ -69,6 +75,12 @@ class RuleEngine:
                 raise ValueError('Invalid readiness attribute')
             if not isinstance(profile.get('ready_attribute', ''), str):
                 raise ValueError('Expected readiness attribute name')
+            tasks = profile.get('embedding_tasks', [])
+            if not isinstance(tasks, list) or any(not isinstance(t, str) or not t for t in tasks):
+                raise ValueError('Invalid embedding task list')
+            dim = profile.get('index_only_dimension', 1)
+            if type(dim) is not int or not 1 <= dim <= 65536:
+                raise ValueError('Invalid index-only dimension')
             if type(profile.get('context_stage_order', 50)) is not int:
                 raise ValueError('Invalid stage order')
             for flag in ('allow_proactive_send', 'allow_startup_broadcast', 'final_pass_only'):
@@ -86,6 +98,9 @@ class RuleEngine:
             self._initial_locks = manager.store.locked_fields.copy()
             self._initial_servers = manager.web.managed_web_servers.copy()
         self.manager = manager
+        manager.context.embedding_fallback = self.index_only_embedding
+        manager.embedding_tasks = {key: set(profile['embedding_tasks']) for key, profile in self.profiles.items()
+                                   if profile.get('embedding_tasks')}
         manager.readiness = self._initial_ready.copy()
         manager.store.locked_fields = self._initial_locks.copy()
         manager.web.managed_web_servers = self._initial_servers.copy()
@@ -97,6 +112,22 @@ class RuleEngine:
             if locks := profile.get('config_policy_locks'):
                 manager.store.locked_fields[key] = {
                     k: self.owner_id if v == '${global.identity.owner_id}' else v for k, v in locks.items()}
+
+    def index_only_embedding(self, package):
+        dim = self.profiles.get(package, {}).get('index_only_dimension')
+        if not dim:
+            return None
+        # A mismatched dimension makes some plugins delete healthy indices on load.
+        # Derive it from the snapshot, not the default for an empty database.
+        directory = self.manager.store.data_dir / package
+        paths = list(directory.glob('*.index'))
+        if paths:
+            import faiss
+            dimensions = {faiss.read_index(str(path)).d for path in paths}
+            if len(dimensions) != 1:
+                raise ValueError('Inconsistent dimensions in index-only storage')
+            dim = dimensions.pop()
+        return IndexOnlyEmbedding(dict(id='index-only', model='unavailable', dim=dim))
 
     def profile(self, package):
         return {**self.defaults, **self.profiles.get(package, {})}

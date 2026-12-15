@@ -23,6 +23,8 @@ plugin_profiles:
     ready_attribute: event_handler
     wire_name: living_memory
     graph_tool: query_knowledge_graph
+    embedding_tasks: [InitializerFinalizeMixin._run_index_maintenance]
+    index_only_dimension: 1024  # No configured embedding: prefer dimensions from existing indices.
     emit_guarded_context: true
     mcp_recall: recall_long_term_memory
     embedding_write_tools: [memorize_long_term_memory]

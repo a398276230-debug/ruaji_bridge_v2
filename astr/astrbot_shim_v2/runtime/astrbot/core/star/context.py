@@ -146,7 +146,13 @@ class Context:
         return self._providers(Provider)
 
     def get_all_embedding_providers(self):
-        return self._providers(EmbeddingProvider)
+        providers = self._providers(EmbeddingProvider)
+        fallback = getattr(self, 'embedding_fallback', None)
+        if not providers and fallback and current_package.get():
+            provider = fallback(current_package.get())
+            if provider is not None:
+                return [provider]
+        return providers
 
     def get_all_rerank_providers(self):
         return self._providers(RerankProvider)

@@ -11,12 +11,13 @@ from aiohttp.test_utils import TestClient, TestServer
 from shim_server import create_app
 
 
-@pytest.fixture
-async def shadow(tmp_path, monkeypatch):
+@pytest.fixture(params=[dict(mode='offline'), dict(mode='offline', instances=[
+    dict(id='chat-only', capability='chat', model='offline')])], ids=['offline', 'no-embedding'])
+async def shadow(tmp_path, monkeypatch, request):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / 'global_config.yaml'
     path.write_text(yaml.safe_dump(dict(paths=dict(plugin_dirs=[str(Path(__file__).resolve().parents[2])],
-        data_dir='data'), identity=dict(owner_id='12345678'), providers=dict(mode='offline'))), 'utf8')
+        data_dir='data'), identity=dict(owner_id='12345678'), providers=request.param)), 'utf8')
     async with TestClient(TestServer(create_app(path, shadow_mode=True))) as client:
         async def call(route, payload=None):
             url = '/api/v1/' + route
