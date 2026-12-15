@@ -28,6 +28,7 @@ import { createModelAdapter, ModelRouter } from '../adapters/model/model-router.
 import { HermesSessionApi } from '../adapters/hermes/hermes-api.js';
 import { ModelSessionStore } from '../storage/model-session-store.js';
 import { HandoffStore } from '../storage/handoff-store.js';
+import { InboundActivityStore } from '../storage/inbound-activity-store.js';
 import { HandoffCoordinator } from '../orchestration/handoff-coordinator.js';
 import { WakeCursorStore } from '../storage/wake-cursor-store.js';
 import { OpenAiCompatibleAdapter } from '../adapters/model/openai-compatible.js';
@@ -123,6 +124,13 @@ export function createContainer(config, overrides = {}) {
   const sessionStore = new SessionStore({
     windowSize: config.decision.localWindowSize,
     rateLimitWindowMs: config.decision.rateLimit.windowMs,
+  });
+  const inboundActivityStore = new InboundActivityStore({
+    cacheDir: config.paths.cacheDir,
+    persistEnabled: config.reply.sideEffectsEnabled,
+    cutoffHour: config.model.sessionCutoffHour,
+    rotationsPerDay: config.model.sessionRotationsPerDay,
+    logger,
   });
   const dedupStore = new DedupStore();
   const sendQueueStore = new SendQueueStore({
@@ -225,7 +233,9 @@ export function createContainer(config, overrides = {}) {
   // 即使 handoff 当前关闭也保留实例，面板开启时才能无需重启补启巡检。
   const handoffCoordinator = config.mode !== 'shadow' && config.reply.sideEffectsEnabled !== false
     ? new HandoffCoordinator({
-        config, logger, modelRouter, modelSessionStore, sessionStore, hermesApi,
+        config, logger, modelRouter, modelSessionStore, sessionStore, inboundActivityStore, hermesApi,
+        // 真实入站只决定是否准备摘要，不能成为跨日后台回执的门禁。
+        isWakeBusy: (id) => wakeFlow.hasPendingWake(id),
         store: new HandoffStore({ cacheDir: config.paths.cacheDir, sessionPrefix: config.model.sessionPrefix, logger }),
       })
     : null;
@@ -385,6 +395,7 @@ export function createContainer(config, overrides = {}) {
     normalizer,
     dedupStore,
     sessionStore,
+    inboundActivityStore,
     eventBus,
     decisionFlow,
     contextFlow,
@@ -474,6 +485,7 @@ export function createContainer(config, overrides = {}) {
     fastAck,
     wakeFlow,
     handoffCoordinator,
+    inboundActivityStore,
     replyAnchorTracker,
     mem0Ingestor,
     shadowRecorder,

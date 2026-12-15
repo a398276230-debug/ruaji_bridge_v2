@@ -54,6 +54,7 @@ export class InboundFlow {
     this.normalizer = deps.normalizer;
     this.dedup = deps.dedupStore;
     this.sessions = deps.sessionStore;
+    this.inboundActivity = deps.inboundActivityStore ?? null;
     this.eventBus = deps.eventBus;
     this.decisionFlow = deps.decisionFlow;
     this.contextFlow = deps.contextFlow;
@@ -211,6 +212,8 @@ export class InboundFlow {
     }
 
     this.health?.increment('messages', 'received');
+    // 只记录通过规范化、去重及白名单门禁的真实 NapCat 入站；业务日由原始消息时间决定。
+    this.inboundActivity?.record(inbound.executionKey, inbound.timestamp);
 
     // 滑窗要在裁决之前记，否则被忽略的群聊内容永远进不了上下文
     this.contextFlow.recordToWindow(inbound);

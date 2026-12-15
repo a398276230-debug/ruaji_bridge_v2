@@ -65,6 +65,8 @@ function fixture(t, { mode = 'immediate', rootDir = directory(t), seed = true, f
   if (seed) {
     c.modelSessionStore.set(group.sessionKey, { tag: oldTag, sessionId: oldGroup, counter: 2 });
     c.modelSessionStore.set(privateChat.sessionKey, { tag: oldTag, sessionId: oldPrivate, counter: 1 });
+    c.inboundActivityStore.record(group.sessionKey, Math.floor(before / 1000));
+    c.inboundActivityStore.record(privateChat.sessionKey, Math.floor(before / 1000));
   }
   const tick = (now) => { ref.now = now; return coordinator.tick(); };
   const reply = (type, targetId) => c.replyFlow.run({
@@ -143,6 +145,18 @@ test('读取及投递拒绝相同 QQ 号群/私聊串账、跨号、错误 key/t
   assert.deepEqual(f.outbound, []);
 });
 
+test('无本业务日 Bridge 入站证据时跳过摘要；补记真实入站后正常准备', async (t) => {
+  const f = fixture(t, { seed: false });
+  f.c.modelSessionStore.set(group.sessionKey, { tag: oldTag, sessionId: oldGroup, counter: 1 });
+  await f.tick(prepare);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.store.read(group, oldTag), null);
+  f.c.inboundActivityStore.record(group.sessionKey, Math.floor((prepare - 60000) / 1000));
+  await f.tick(prepare + 15000);
+  assert.deepEqual(f.requests.map((r) => r.id), [oldGroup]);
+  assert.equal(f.store.read(group, oldTag).content, `专属交接 ${oldGroup}`);
+});
+
 test('first_message：不建冷群；真实首轮只给本目标注入一次，QQ 只有正常答复', async (t) => {
   const f = fixture(t, { mode: 'first_message' });
   await f.tick(prepare);
@@ -167,6 +181,17 @@ test('first_message：不建冷群；真实首轮只给本目标注入一次，Q
   assert.ok(text(f.requests[4]).includes(oldPrivate));
   assert.ok(!text(f.requests[4]).includes(oldGroup));
   assert.deepEqual(f.outbound.map((o) => o.text), ['正常答复。', '正常答复。', '正常答复。']);
+});
+
+test('cutoff 后旧周期入站与旧 session 映射均不能误作新业务日活动', async (t) => {
+  const f = fixture(t, { seed: false });
+  f.c.modelSessionStore.set(group.sessionKey, { tag: oldTag, sessionId: oldGroup, counter: 1 });
+  f.c.inboundActivityStore.record(group.sessionKey, Math.floor((cutoff - 1) / 1000));
+  f.ref.now = cutoff;
+  await f.tick(cutoff);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.store.read(group, oldTag)?.content ?? '', '');
+  assert.equal(f.c.inboundActivityStore.has(group.sessionKey, '20261206'), false);
 });
 
 test('定时投递在途时首轮等待；首轮抢先时主动模式不重复投递', async (t) => {
@@ -217,6 +242,7 @@ test('可配分界 UTC+8 跨午夜；多轮转只取末轮到次日首轮，失�
   const f = fixture(t, { model: { sessionCutoffHour: 0, sessionRotationsPerDay: 12 }, failure: 'qq_group_123_20261206_1' });
   f.c.modelSessionStore.set(group.sessionKey, { tag: '20261205_12', sessionId: 'qq_group_123_20261205_12' });
   const boundary = Date.parse('2026-12-05T16:00:00Z');
+  f.c.inboundActivityStore.record(group.sessionKey, Math.floor((boundary - 1000) / 1000));
   await f.tick(boundary - 20 * 60000 - 1);
   assert.equal(f.requests.length, 0);
   await f.tick(boundary - 20 * 60000);
