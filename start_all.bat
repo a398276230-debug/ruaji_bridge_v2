@@ -22,7 +22,6 @@ echo.
 echo ====================================================
 echo   Services started in new windows:
 echo   - Unified AstrBot Host API:  http://127.0.0.1:8870
-echo   - LivingMemory Dashboard:    http://127.0.0.1:8878/dashboard/
 echo   - GroupChatPlus Dashboard:   http://127.0.0.1:1451/
 echo   - Ruaji Bridge Panel:        http://127.0.0.1:29998
 echo ====================================================
