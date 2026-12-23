@@ -11,6 +11,54 @@
 
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve, basename } from 'node:path';
+import { parseCqMessage } from '../adapters/napcat/cq.js';
+import {
+  INLINE_NODE_KEYS,
+  isForwardSegment,
+  classifyForwardTarget,
+  extractInlineNodesFromSegmentData,
+  extractForwardSegmentId,
+  extractForwardFromMessagePayload,
+  extractForwardNodesFromResponse,
+} from '../adapters/napcat/forward-helper.js';
+
+export const DEFAULT_FORWARD_MAX_DEPTH = 6;
+export const HARD_FORWARD_MAX_DEPTH = 10;
+export const DEFAULT_FORWARD_MAX_API_CALLS = 30;
+export const HARD_FORWARD_MAX_API_CALLS = 100;
+export const DEFAULT_FORWARD_REQUEST_TIMEOUT_MS = 12000;
+export const DEFAULT_FORWARD_TOTAL_TIMEOUT_MS = 45000;
+export const DEFAULT_FORWARD_MAX_NODES = 500;
+
+function clampInt(value, fallback, min, max) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(n)));
+}
+
+function isEmptyForwardPayloadResponse(res) {
+  const msg = String(res?.message ?? res?.wording ?? res?.msg ?? '').toLowerCase();
+  return msg.includes('download forward message payload is empty');
+}
+
+function describeFailureReason(failure) {
+  if (!failure || typeof failure !== 'object') return '未知错误';
+  const detail = failure.message ?? failure.wording ?? failure.msg ?? failure.error;
+  return detail ? String(detail) : '未知错误';
+}
+
+function stripRawInlineArrays(rawData) {
+  const out = { ...rawData };
+  for (const key of INLINE_NODE_KEYS) {
+    if (Array.isArray(out[key])) {
+      delete out[key];
+    } else if (typeof out[key] === 'string' && out[key].trim().startsWith('[')) {
+      delete out[key];
+    }
+  }
+  return out;
+}
 
 export const ONEBOT_TOOLS_MANIFEST = [
   {
@@ -79,13 +127,25 @@ export const ONEBOT_TOOLS_MANIFEST = [
   },
   {
     name: 'get_forward_messages',
-    description: '解包并读取合并转发消息（聊天记录包）的具体内容。需要提供消息 ID (message_id)。',
+    description: '解包并递归展开合并转发消息（聊天记录包，支持多层套娃嵌套展开）。可提供消息 message_id（含负数 ID）或转发资源 id / res_id。',
     parameters: {
       type: 'object',
       properties: {
-        message_id: { type: 'string', description: '合并转发消息的 message_id。' },
+        message_id: {
+          type: 'string',
+          description: '合并转发消息的 message_id（支持正/负数消息 ID，也可直接传入 forward 段的 id / res_id）。',
+        },
+        id: {
+          type: 'string',
+          description: '可选。直接指定 forward 段的资源 ID（resId / forward_id）；与 message_id 二选一即可。',
+          default: '',
+        },
+        max_depth: {
+          type: 'integer',
+          description: '可选。最大递归展开层数（含最外层，默认 6，范围 1-10）。',
+          default: DEFAULT_FORWARD_MAX_DEPTH,
+        },
       },
-      required: ['message_id'],
     },
   },
   {
@@ -269,6 +329,16 @@ export class OneBotToolsExecutor {
     this.httpUrl = String(opts.httpUrl || process.env.NAPCAT_HTTP_URL || 'http://127.0.0.1:3000').replace(/\/$/, '');
     this.accessToken = String(opts.accessToken || process.env.NAPCAT_ACCESS_TOKEN || '');
     this.downloadDir = resolve(opts.downloadDir || process.env.NAPCAT_DOWNLOAD_DIR || './data/received_files');
+    this._fetchImpl = opts.fetchImpl ?? null;
+    this.forwardMaxDepth = clampInt(opts.forwardMaxDepth, DEFAULT_FORWARD_MAX_DEPTH, 1, HARD_FORWARD_MAX_DEPTH);
+    this.forwardMaxApiCalls = clampInt(opts.forwardMaxApiCalls, DEFAULT_FORWARD_MAX_API_CALLS, 1, HARD_FORWARD_MAX_API_CALLS);
+    this.forwardRequestTimeoutMs = clampInt(opts.forwardRequestTimeoutMs, DEFAULT_FORWARD_REQUEST_TIMEOUT_MS, 50, 120000);
+    this.forwardTotalTimeoutMs = clampInt(opts.forwardTotalTimeoutMs, DEFAULT_FORWARD_TOTAL_TIMEOUT_MS, 50, 180000);
+    this.forwardMaxNodes = clampInt(opts.forwardMaxNodes, DEFAULT_FORWARD_MAX_NODES, 10, 5000);
+  }
+
+  get fetchFn() {
+    return this._fetchImpl ?? globalThis.fetch;
   }
 
   isSupported(name) {
@@ -302,7 +372,7 @@ export class OneBotToolsExecutor {
 
     let res;
     try {
-      res = await fetch(url, init);
+      res = await this.fetchFn(url, init);
     } catch (err) {
       return {
         ok: false,
@@ -406,7 +476,7 @@ export class OneBotToolsExecutor {
           const fname = fileName || `group_file_${Date.now()}_${basename(fid)}`;
           const targetPath = resolve(this.downloadDir, basename(fname));
 
-          const dlRes = await fetch(fileUrl, { signal: AbortSignal.timeout(120000) });
+          const dlRes = await this.fetchFn(fileUrl, { signal: AbortSignal.timeout(120000) });
           if (!dlRes.ok) return { ok: false, error: 'download_failed', status: dlRes.status };
           const buffer = Buffer.from(await dlRes.arrayBuffer());
           writeFileSync(targetPath, buffer);
@@ -478,12 +548,8 @@ export class OneBotToolsExecutor {
         }
 
         case 'get_forward_messages': {
-          const mid = String(args.message_id || '').trim();
-          if (!mid) return { ok: false, error: 'missing_message_id', message: '必须提供 message_id' };
-          const res = await this._onebotRequest('get_forward_msg', { query: { message_id: mid } });
-          if (!this._isSucceeded(res)) return this._formatFailure(res);
-          let msgs = res.data?.messages ?? res.data;
-          result = { ok: true, messageId: mid, messages: Array.isArray(msgs) ? msgs : [] };
+          result = await this._executeGetForwardMessages(args, started);
+          if (!result.ok) return result;
           break;
         }
 
@@ -696,5 +762,737 @@ export class OneBotToolsExecutor {
         elapsedMs: Date.now() - started,
       };
     }
+  }
+
+  async _executeGetForwardMessages(args = {}, started = Date.now()) {
+    const hasMessageIdArg =
+      args.message_id !== undefined && args.message_id !== null && String(args.message_id).trim() !== '';
+    const explicitResVal =
+      args.res_id ?? args.resId ?? args.forward_id ?? args.forwardId ?? args.id;
+    const hasExplicitResArg =
+      explicitResVal !== undefined && explicitResVal !== null && String(explicitResVal).trim() !== '';
+
+    const rawTarget = hasMessageIdArg ? args.message_id : explicitResVal;
+    const targetId = rawTarget !== undefined && rawTarget !== null ? String(rawTarget).trim() : '';
+    if (!targetId) {
+      return { ok: false, error: 'missing_message_id', message: '必须提供 message_id' };
+    }
+
+    const preferResId = !hasMessageIdArg && hasExplicitResArg;
+    const maxDepth = clampInt(args.max_depth, this.forwardMaxDepth, 1, HARD_FORWARD_MAX_DEPTH);
+    const maxApiCalls = clampInt(args.max_api_calls, this.forwardMaxApiCalls, 1, HARD_FORWARD_MAX_API_CALLS);
+    const totalTimeoutMs = this.forwardTotalTimeoutMs;
+
+    const ctx = {
+      maxDepth,
+      maxApiCalls,
+      maxNodes: this.forwardMaxNodes,
+      requestTimeoutMs: this.forwardRequestTimeoutMs,
+      totalTimeoutMs,
+      deadline: started + totalTimeoutMs,
+      apiCalls: 0,
+      processedNodes: 0,
+      reachedDepth: 0,
+      truncated: false,
+      truncationReasons: new Set(),
+      activeIds: new Set(),
+      activeObjectRefs: new WeakSet(),
+      fetchCache: new Map(),
+      stats: {
+        expandedForwards: 0,
+        inlineForwards: 0,
+        failedForwards: 0,
+        truncatedForwards: 0,
+      },
+    };
+
+    const rootOutcome = await this._resolveForwardTarget(targetId, { preferResId, ctx });
+    if (!rootOutcome.ok) {
+      return rootOutcome.failure || {
+        ok: false,
+        error: 'onebot_failed',
+        message: '获取合并转发消息失败',
+      };
+    }
+
+    ctx.stats.expandedForwards += 1;
+    if (rootOutcome.source === 'inline') {
+      ctx.stats.inlineForwards += 1;
+    }
+
+    const addedActiveIds = [];
+    for (const id of [targetId, rootOutcome.resolvedId]) {
+      if (id && !ctx.activeIds.has(id)) {
+        ctx.activeIds.add(id);
+        addedActiveIds.push(id);
+      }
+    }
+    if (Array.isArray(rootOutcome.messages)) {
+      ctx.activeObjectRefs.add(rootOutcome.messages);
+    }
+
+    let messages;
+    try {
+      messages = await this._expandForwardNodes(rootOutcome.messages, 1, ctx);
+    } finally {
+      for (const id of addedActiveIds) ctx.activeIds.delete(id);
+      if (Array.isArray(rootOutcome.messages)) {
+        ctx.activeObjectRefs.delete(rootOutcome.messages);
+      }
+    }
+
+    return {
+      ok: true,
+      messageId: targetId,
+      ...(rootOutcome.resolvedId && rootOutcome.resolvedId !== targetId
+        ? { resolvedForwardId: rootOutcome.resolvedId }
+        : {}),
+      messages,
+      truncated: ctx.truncated,
+      truncationReasons: Array.from(ctx.truncationReasons),
+      stats: {
+        apiCalls: ctx.apiCalls,
+        maxDepth: ctx.maxDepth,
+        maxApiCalls: ctx.maxApiCalls,
+        reachedDepth: ctx.reachedDepth,
+        expandedForwards: ctx.stats.expandedForwards,
+        inlineForwards: ctx.stats.inlineForwards,
+        failedForwards: ctx.stats.failedForwards,
+        truncatedForwards: ctx.stats.truncatedForwards,
+      },
+    };
+  }
+
+  async _guardedForwardRequest(ctx, action, { query } = {}) {
+    const remainingMs = ctx.deadline - Date.now();
+    if (remainingMs <= 0) {
+      return {
+        ok: false,
+        timeoutBudgetExceeded: true,
+        error: 'timeout_budget_exceeded',
+        message: `合并转发展开总耗时已达上限 (${ctx.totalTimeoutMs}ms)`,
+      };
+    }
+    if (ctx.apiCalls >= ctx.maxApiCalls) {
+      return {
+        ok: false,
+        budgetExceeded: true,
+        error: 'api_budget_exceeded',
+        message: `合并转发单次调用 API 请求次数已达上限 (${ctx.maxApiCalls})`,
+      };
+    }
+
+    ctx.apiCalls += 1;
+    const reqTimeoutMs = Math.max(50, Math.min(ctx.requestTimeoutMs, remainingMs));
+    const res = await this._onebotRequest(action, { query, timeoutMs: reqTimeoutMs });
+    if (res?.ok === false && res?.error === 'onebot_unreachable' && Date.now() >= ctx.deadline) {
+      return {
+        ...res,
+        timeoutBudgetExceeded: true,
+        error: 'timeout_budget_exceeded',
+      };
+    }
+    return res;
+  }
+
+  async _callGetForwardMsgByResId(ctx, resId, { allowMessageIdFallback = true } = {}) {
+    const res1 = await this._guardedForwardRequest(ctx, 'get_forward_msg', { query: { id: resId } });
+    if (res1?.budgetExceeded || res1?.timeoutBudgetExceeded) {
+      return {
+        ok: false,
+        budgetExceeded: Boolean(res1.budgetExceeded),
+        timeoutBudgetExceeded: Boolean(res1.timeoutBudgetExceeded),
+        resolvedId: resId,
+        failure: res1,
+      };
+    }
+
+    if (this._isSucceeded(res1)) {
+      const nodes = extractForwardNodesFromResponse(res1);
+      if (nodes !== null) {
+        return { ok: true, messages: nodes, resolvedId: resId, source: 'api' };
+      }
+      return {
+        ok: false,
+        resolvedId: resId,
+        failure: {
+          ok: false,
+          error: 'empty_forward_payload',
+          message: '协议端返回空的合并转发载荷',
+          raw: res1,
+        },
+      };
+    }
+
+    const canFallbackToMessageId =
+      allowMessageIdFallback &&
+      res1?.error !== 'onebot_unreachable' &&
+      !isEmptyForwardPayloadResponse(res1) &&
+      !classifyForwardTarget(resId).isNonPositiveNumeric;
+
+    if (canFallbackToMessageId && ctx.apiCalls < ctx.maxApiCalls && Date.now() < ctx.deadline) {
+      const res2 = await this._guardedForwardRequest(ctx, 'get_forward_msg', { query: { message_id: resId } });
+      if (!res2?.budgetExceeded && !res2?.timeoutBudgetExceeded && this._isSucceeded(res2)) {
+        const nodes = extractForwardNodesFromResponse(res2);
+        if (nodes !== null) {
+          return { ok: true, messages: nodes, resolvedId: resId, source: 'api' };
+        }
+      }
+    }
+
+    return {
+      ok: false,
+      resolvedId: resId,
+      failure: this._formatFailure(res1),
+    };
+  }
+
+  async _resolveForwardTarget(rawTargetId, { preferResId = false, ctx }) {
+    const target = classifyForwardTarget(rawTargetId);
+    const { id, isNumeric, isNonPositiveNumeric, isPositiveNumeric } = target;
+    if (!id) {
+      return {
+        ok: false,
+        failure: { ok: false, error: 'missing_forward_id', message: '缺少合并转发 ID' },
+      };
+    }
+
+    const cacheKey = `${preferResId || !isNumeric ? 'res' : 'msg'}:${id}`;
+    if (ctx.fetchCache.has(cacheKey)) {
+      return ctx.fetchCache.get(cacheKey);
+    }
+
+    // 1. 负数或 0 的 message_id：SnowLuma 直接传给 get_forward_msg 会跳过 getMessage 并报空 payload，
+    //    必须先调 get_msg 提取 forward 段内的 resId，再用 { id: resId } 调 get_forward_msg。
+    if (isNonPositiveNumeric) {
+      const msgRes = await this._guardedForwardRequest(ctx, 'get_msg', { query: { message_id: id } });
+      if (msgRes?.budgetExceeded || msgRes?.timeoutBudgetExceeded) {
+        return {
+          ok: false,
+          budgetExceeded: Boolean(msgRes.budgetExceeded),
+          timeoutBudgetExceeded: Boolean(msgRes.timeoutBudgetExceeded),
+          failure: msgRes,
+        };
+      }
+
+      if (this._isSucceeded(msgRes)) {
+        const extracted = extractForwardFromMessagePayload(msgRes.data);
+        if (extracted.inlineNodes) {
+          const out = {
+            ok: true,
+            messages: extracted.inlineNodes,
+            resolvedId: extracted.resId || id,
+            source: 'inline',
+          };
+          ctx.fetchCache.set(cacheKey, out);
+          return out;
+        }
+        if (extracted.resId) {
+          if (ctx.activeIds.has(extracted.resId)) {
+            return { ok: false, cycleDetected: true, resolvedId: extracted.resId };
+          }
+          if (ctx.fetchCache.has(`res:${extracted.resId}`)) {
+            return ctx.fetchCache.get(`res:${extracted.resId}`);
+          }
+          const viaResId = await this._callGetForwardMsgByResId(ctx, extracted.resId, {
+            allowMessageIdFallback: !classifyForwardTarget(extracted.resId).isNonPositiveNumeric,
+          });
+          if (viaResId.ok) {
+            ctx.fetchCache.set(cacheKey, viaResId);
+            ctx.fetchCache.set(`res:${extracted.resId}`, viaResId);
+          }
+          return { ...viaResId, resolvedId: extracted.resId };
+        }
+      }
+
+      if (msgRes?.error === 'onebot_unreachable') {
+        return { ok: false, failure: this._formatFailure(msgRes) };
+      }
+
+      // 兜底：极端情况下某协议端允许 { id: "-..." } 直接查（绝不传负数 message_id）
+      if (ctx.apiCalls < ctx.maxApiCalls && Date.now() < ctx.deadline) {
+        const directById = await this._callGetForwardMsgByResId(ctx, id, { allowMessageIdFallback: false });
+        if (directById.ok) {
+          ctx.fetchCache.set(cacheKey, directById);
+          return directById;
+        }
+      }
+
+      if (this._isSucceeded(msgRes)) {
+        return {
+          ok: false,
+          failure: {
+            ok: false,
+            error: 'missing_forward_res_id',
+            message: `消息 ${id} 中未找到可解包的合并转发 forward 段或 resId`,
+            raw: msgRes,
+          },
+        };
+      }
+      return { ok: false, failure: this._formatFailure(msgRes) };
+    }
+
+    // 2. 非数字字符串（resId）或显式标记为 resId 的标识：优先 { id: resId }，兼容回退 { message_id: resId }
+    if (!isNumeric || (isPositiveNumeric && preferResId)) {
+      const fwdOut = await this._callGetForwardMsgByResId(ctx, id, { allowMessageIdFallback: true });
+      if (fwdOut.ok || fwdOut.budgetExceeded || fwdOut.timeoutBudgetExceeded) {
+        if (fwdOut.ok) ctx.fetchCache.set(cacheKey, fwdOut);
+        return fwdOut;
+      }
+
+      // 若嵌套段里放的其实是正整数常规 message_id，再用 get_msg 反查一次 resId
+      if (isPositiveNumeric && fwdOut.failure?.error !== 'onebot_unreachable') {
+        const msgRes = await this._guardedForwardRequest(ctx, 'get_msg', { query: { message_id: id } });
+        if (msgRes?.budgetExceeded || msgRes?.timeoutBudgetExceeded) {
+          return fwdOut;
+        }
+        if (this._isSucceeded(msgRes)) {
+          const extracted = extractForwardFromMessagePayload(msgRes.data);
+          if (extracted.inlineNodes) {
+            const out = {
+              ok: true,
+              messages: extracted.inlineNodes,
+              resolvedId: extracted.resId || id,
+              source: 'inline',
+            };
+            ctx.fetchCache.set(cacheKey, out);
+            return out;
+          }
+          if (extracted.resId && extracted.resId !== id) {
+            if (ctx.activeIds.has(extracted.resId)) {
+              return { ok: false, cycleDetected: true, resolvedId: extracted.resId };
+            }
+            const viaResId = await this._callGetForwardMsgByResId(ctx, extracted.resId);
+            if (viaResId.ok) {
+              ctx.fetchCache.set(cacheKey, viaResId);
+              ctx.fetchCache.set(`res:${extracted.resId}`, viaResId);
+            }
+            return { ...viaResId, resolvedId: extracted.resId };
+          }
+        }
+      }
+
+      return fwdOut;
+    }
+
+    // 3. 正整数 message_id：保持原有单次 get_forward_msg({ message_id }) 主路径，失败时走 get_msg -> { id: resId } 回退
+    const res1 = await this._guardedForwardRequest(ctx, 'get_forward_msg', { query: { message_id: id } });
+    if (res1?.budgetExceeded || res1?.timeoutBudgetExceeded) {
+      return {
+        ok: false,
+        budgetExceeded: Boolean(res1.budgetExceeded),
+        timeoutBudgetExceeded: Boolean(res1.timeoutBudgetExceeded),
+        failure: res1,
+      };
+    }
+
+    if (this._isSucceeded(res1)) {
+      const nodes = extractForwardNodesFromResponse(res1);
+      if (nodes !== null) {
+        const out = { ok: true, messages: nodes, resolvedId: id, source: 'api' };
+        ctx.fetchCache.set(cacheKey, out);
+        return out;
+      }
+    }
+
+    if (res1?.error === 'onebot_unreachable') {
+      return { ok: false, failure: this._formatFailure(res1) };
+    }
+
+    const msgRes = await this._guardedForwardRequest(ctx, 'get_msg', { query: { message_id: id } });
+    if (msgRes?.budgetExceeded || msgRes?.timeoutBudgetExceeded) {
+      return {
+        ok: false,
+        budgetExceeded: Boolean(msgRes.budgetExceeded),
+        timeoutBudgetExceeded: Boolean(msgRes.timeoutBudgetExceeded),
+        failure: msgRes,
+      };
+    }
+
+    if (this._isSucceeded(msgRes)) {
+      const extracted = extractForwardFromMessagePayload(msgRes.data);
+      if (extracted.inlineNodes) {
+        const out = {
+          ok: true,
+          messages: extracted.inlineNodes,
+          resolvedId: extracted.resId || id,
+          source: 'inline',
+        };
+        ctx.fetchCache.set(cacheKey, out);
+        return out;
+      }
+      if (extracted.resId) {
+        if (ctx.activeIds.has(extracted.resId)) {
+          return { ok: false, cycleDetected: true, resolvedId: extracted.resId };
+        }
+        if (ctx.fetchCache.has(`res:${extracted.resId}`)) {
+          return ctx.fetchCache.get(`res:${extracted.resId}`);
+        }
+        const viaResId = await this._callGetForwardMsgByResId(ctx, extracted.resId, {
+          allowMessageIdFallback: extracted.resId !== id,
+        });
+        if (viaResId.ok) {
+          ctx.fetchCache.set(cacheKey, viaResId);
+          ctx.fetchCache.set(`res:${extracted.resId}`, viaResId);
+        }
+        return { ...viaResId, resolvedId: extracted.resId };
+      }
+    }
+
+    // 兼容协议端只认 { id } 而不认 { message_id } 的情形
+    if (ctx.apiCalls < ctx.maxApiCalls && Date.now() < ctx.deadline) {
+      const resById = await this._callGetForwardMsgByResId(ctx, id, { allowMessageIdFallback: false });
+      if (resById.ok) {
+        ctx.fetchCache.set(cacheKey, resById);
+        return resById;
+      }
+    }
+
+    const fallbackFailure = this._isSucceeded(res1)
+      ? { ok: false, error: 'empty_forward_payload', message: '协议端返回空的合并转发载荷', raw: res1 }
+      : this._formatFailure(res1);
+    return { ok: false, failure: fallbackFailure };
+  }
+
+  async _expandForwardNodes(rawNodes, depth, ctx) {
+    if (!Array.isArray(rawNodes)) return [];
+    ctx.reachedDepth = Math.max(ctx.reachedDepth, depth);
+
+    const out = [];
+    for (const rawNode of rawNodes) {
+      if (ctx.processedNodes >= ctx.maxNodes) {
+        ctx.truncated = true;
+        ctx.truncationReasons.add('node_budget_exceeded');
+        out.push({
+          type: 'system_notice',
+          truncated: true,
+          truncationReason: 'node_budget_exceeded',
+          placeholder: `[合并转发节点总数已达安全上限 ${ctx.maxNodes} 条，后续节点已省略]`,
+        });
+        break;
+      }
+      ctx.processedNodes += 1;
+      out.push(await this._expandSingleNode(rawNode, depth, ctx));
+    }
+    return out;
+  }
+
+  async _expandSingleNode(rawNode, depth, ctx) {
+    if (!rawNode || typeof rawNode !== 'object' || Array.isArray(rawNode)) {
+      return rawNode;
+    }
+
+    // 若节点数组里直接放了 forward 段（极少数内联形态）
+    if (isForwardSegment(rawNode)) {
+      return this._expandForwardSegment(rawNode, depth, ctx);
+    }
+
+    const nodeType = String(rawNode.type ?? '').toLowerCase();
+    if (nodeType === 'node' && rawNode.data && typeof rawNode.data === 'object' && !Array.isArray(rawNode.data)) {
+      const dataClone = { ...rawNode.data };
+      await this._expandNodeContainer(dataClone, depth, ctx);
+      return { ...rawNode, data: dataClone };
+    }
+
+    const nodeClone = { ...rawNode };
+    await this._expandNodeContainer(nodeClone, depth, ctx);
+    return nodeClone;
+  }
+
+  async _expandNodeContainer(container, depth, ctx) {
+    if (container.message !== undefined && container.message !== null) {
+      await this._expandSegmentCarrier(container, 'message', container.raw_message, depth, ctx);
+      return;
+    }
+    if (container.content !== undefined && container.content !== null) {
+      await this._expandSegmentCarrier(container, 'content', container.raw_message, depth, ctx);
+      return;
+    }
+    if (typeof container.raw_message === 'string' && container.raw_message.includes('[CQ:')) {
+      await this._expandCqStringIntoForwards(container, container.raw_message, depth, ctx);
+    }
+  }
+
+  async _expandSegmentCarrier(container, key, rawMessageFallback, depth, ctx) {
+    const carrier = container[key];
+
+    if (Array.isArray(carrier)) {
+      const nextSegments = [];
+      for (const seg of carrier) {
+        if (isForwardSegment(seg)) {
+          nextSegments.push(await this._expandForwardSegment(seg, depth, ctx));
+        } else {
+          nextSegments.push(seg);
+        }
+      }
+      container[key] = nextSegments;
+      return;
+    }
+
+    if (carrier && typeof carrier === 'object') {
+      if (isForwardSegment(carrier)) {
+        container[key] = await this._expandForwardSegment(carrier, depth, ctx);
+      }
+      return;
+    }
+
+    if (typeof carrier === 'string') {
+      const trimmed = carrier.trim();
+      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed) && parsed.some((s) => isForwardSegment(s))) {
+            const expandedSegs = [];
+            for (const seg of parsed) {
+              if (isForwardSegment(seg)) {
+                expandedSegs.push((await this._expandForwardSegment(seg, depth, ctx)).data);
+              }
+            }
+            if (expandedSegs.length > 0) container.forwards = expandedSegs;
+            return;
+          }
+          if (isForwardSegment(parsed)) {
+            container.forwards = [(await this._expandForwardSegment(parsed, depth, ctx)).data];
+            return;
+          }
+        } catch {
+          // 非 JSON 字符串，继续走 CQ 解析
+        }
+      }
+
+      const expandedFromCarrier = await this._expandCqStringIntoForwards(container, carrier, depth, ctx);
+      if (!expandedFromCarrier && typeof rawMessageFallback === 'string' && rawMessageFallback !== carrier) {
+        await this._expandCqStringIntoForwards(container, rawMessageFallback, depth, ctx);
+      }
+    }
+  }
+
+  async _expandCqStringIntoForwards(container, rawStr, depth, ctx) {
+    if (!rawStr || !/\[CQ:(?:forward|forward_msg|multimsg|nodes)\b/i.test(rawStr)) {
+      return false;
+    }
+    const parsedSegments = parseCqMessage(rawStr);
+    const forwardSegments = parsedSegments.filter((seg) => isForwardSegment(seg));
+    if (forwardSegments.length === 0) return false;
+
+    const expandedForwards = [];
+    for (const seg of forwardSegments) {
+      const expandedSeg = await this._expandForwardSegment(seg, depth, ctx);
+      expandedForwards.push(expandedSeg.data);
+    }
+    container.forwards = expandedForwards;
+    return true;
+  }
+
+  async _expandForwardSegment(seg, depth, ctx) {
+    const rawData = seg.data && typeof seg.data === 'object' && !Array.isArray(seg.data)
+      ? { ...seg.data }
+      : {};
+    const { nodes: inlineNodes, hasEmptyInlineArray } = extractInlineNodesFromSegmentData(
+      seg.data !== undefined ? seg.data : seg,
+    );
+    const { id: forwardId, preferResId } = extractForwardSegmentId(
+      Object.keys(rawData).length > 0 ? rawData : seg,
+    );
+    const idLabel = forwardId ? `(id=${forwardId})` : '';
+    const nextDepth = depth + 1;
+
+    const markTruncated = (reason, placeholder, extra = {}) => {
+      ctx.truncated = true;
+      ctx.truncationReasons.add(reason);
+      ctx.stats.truncatedForwards += 1;
+      const cleanBase = stripRawInlineArrays(rawData);
+      if (inlineNodes) cleanBase.inlineNodeCount = inlineNodes.length;
+      return {
+        ...seg,
+        data: {
+          ...cleanBase,
+          ...extra,
+          expanded: false,
+          truncated: true,
+          truncationReason: reason,
+          placeholder,
+        },
+      };
+    };
+
+    // 1. 环检测（字符串 ID active path + 内联对象引用 WeakSet）
+    if (
+      (forwardId && ctx.activeIds.has(forwardId)) ||
+      (inlineNodes && ctx.activeObjectRefs.has(inlineNodes)) ||
+      ctx.activeObjectRefs.has(seg)
+    ) {
+      return markTruncated(
+        'cycle_detected',
+        `[嵌套合并转发${idLabel}: 检测到循环引用，已停止展开]`,
+      );
+    }
+
+    // 2. 深度上限保护
+    if (nextDepth > ctx.maxDepth) {
+      return markTruncated(
+        'max_depth_exceeded',
+        `[嵌套合并转发${idLabel}: 已达最大展开深度 ${ctx.maxDepth} 层]`,
+      );
+    }
+
+    // 3. 本地内联节点优先展开（NapCat parseMultMsg 场景，不消耗远程 API 预算）
+    if (inlineNodes) {
+      ctx.stats.inlineForwards += 1;
+      ctx.stats.expandedForwards += 1;
+      const addedId = forwardId && !ctx.activeIds.has(forwardId) ? forwardId : null;
+      if (addedId) ctx.activeIds.add(addedId);
+      ctx.activeObjectRefs.add(inlineNodes);
+      ctx.activeObjectRefs.add(seg);
+
+      let childMessages;
+      try {
+        childMessages = await this._expandForwardNodes(inlineNodes, nextDepth, ctx);
+      } finally {
+        if (addedId) ctx.activeIds.delete(addedId);
+        ctx.activeObjectRefs.delete(inlineNodes);
+        ctx.activeObjectRefs.delete(seg);
+      }
+
+      const cleanBase = stripRawInlineArrays(rawData);
+      return {
+        ...seg,
+        data: {
+          ...cleanBase,
+          expanded: true,
+          source: 'inline',
+          messages: childMessages,
+        },
+      };
+    }
+
+    // 4. 无内联节点且无可用 ID
+    if (!forwardId) {
+      if (hasEmptyInlineArray) {
+        const cleanBase = stripRawInlineArrays(rawData);
+        return {
+          ...seg,
+          data: {
+            ...cleanBase,
+            expanded: true,
+            source: 'inline',
+            messages: [],
+          },
+        };
+      }
+      ctx.stats.failedForwards += 1;
+      return {
+        ...seg,
+        data: {
+          ...rawData,
+          expanded: false,
+          error: 'missing_forward_id',
+          errorMessage: 'forward 段缺少有效的 id / res_id',
+          placeholder: '[嵌套合并转发: 缺少有效 id，无法展开]',
+        },
+      };
+    }
+
+    // 5. 远程拉取前先检查耗时与 API 调用预算
+    if (Date.now() >= ctx.deadline) {
+      return markTruncated(
+        'timeout_budget_exceeded',
+        `[嵌套合并转发${idLabel}: 已达展开总耗时上限]`,
+      );
+    }
+
+    const targetInfo = classifyForwardTarget(forwardId);
+    const cacheKey = `${preferResId || !targetInfo.isNumeric ? 'res' : 'msg'}:${forwardId}`;
+    if (!ctx.fetchCache.has(cacheKey) && ctx.apiCalls >= ctx.maxApiCalls) {
+      return markTruncated(
+        'api_budget_exceeded',
+        `[嵌套合并转发${idLabel}: 已达单次调用 API 请求上限 ${ctx.maxApiCalls} 次]`,
+      );
+    }
+
+    const outcome = await this._resolveForwardTarget(forwardId, { preferResId, ctx });
+    const resolvedExtra =
+      outcome.resolvedId && outcome.resolvedId !== forwardId
+        ? { resolved_id: outcome.resolvedId }
+        : {};
+
+    if (outcome.cycleDetected) {
+      return markTruncated(
+        'cycle_detected',
+        `[嵌套合并转发${idLabel}: 检测到循环引用，已停止展开]`,
+        resolvedExtra,
+      );
+    }
+    if (outcome.budgetExceeded) {
+      return markTruncated(
+        'api_budget_exceeded',
+        `[嵌套合并转发${idLabel}: 已达单次调用 API 请求上限 ${ctx.maxApiCalls} 次]`,
+        resolvedExtra,
+      );
+    }
+    if (outcome.timeoutBudgetExceeded) {
+      return markTruncated(
+        'timeout_budget_exceeded',
+        `[嵌套合并转发${idLabel}: 已达展开总耗时上限]`,
+        resolvedExtra,
+      );
+    }
+
+    // 6. 内层拉取失败容错：保留原 id 与失败占位，绝不中断外层或兄弟节点展开
+    if (!outcome.ok) {
+      ctx.stats.failedForwards += 1;
+      const reason = describeFailureReason(outcome.failure);
+      const cleanBase = stripRawInlineArrays(rawData);
+      return {
+        ...seg,
+        data: {
+          ...cleanBase,
+          ...resolvedExtra,
+          expanded: false,
+          error: outcome.failure?.error || 'forward_fetch_failed',
+          errorMessage: reason,
+          placeholder: `[嵌套合并转发${idLabel}: 内容获取失败（${reason}）]`,
+        },
+      };
+    }
+
+    // 7. 拉取成功，推入 activeIds 递归展开子节点
+    ctx.stats.expandedForwards += 1;
+    if (outcome.source === 'inline') {
+      ctx.stats.inlineForwards += 1;
+    }
+
+    const addedIds = [];
+    for (const id of [forwardId, outcome.resolvedId]) {
+      if (id && !ctx.activeIds.has(id)) {
+        ctx.activeIds.add(id);
+        addedIds.push(id);
+      }
+    }
+    if (Array.isArray(outcome.messages)) {
+      ctx.activeObjectRefs.add(outcome.messages);
+    }
+
+    let childMessages;
+    try {
+      childMessages = await this._expandForwardNodes(outcome.messages, nextDepth, ctx);
+    } finally {
+      for (const id of addedIds) ctx.activeIds.delete(id);
+      if (Array.isArray(outcome.messages)) {
+        ctx.activeObjectRefs.delete(outcome.messages);
+      }
+    }
+
+    const cleanBase = stripRawInlineArrays(rawData);
+    return {
+      ...seg,
+      data: {
+        ...cleanBase,
+        ...resolvedExtra,
+        expanded: true,
+        source: outcome.source || 'api',
+        messages: childMessages,
+      },
+    };
   }
 }

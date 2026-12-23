@@ -124,3 +124,57 @@ test('输入状态的业务失败和 HTTP 失败必须反馈给刷新器，避�
     await assert.rejects(() => api.setInputStatus('10000001'), SendError);
   }
 });
+
+test('getForwardMsg 对负数 messageId 先走 get_msg 取 resId 再查 get_forward_msg，不触发 SnowLuma 空 payload 业务失败', async () => {
+  const { api, fetchImpl, logger } = build({
+    'GET /get_msg': ({ url }) => {
+      assert.equal(url.searchParams.get('message_id'), '-2147480009');
+      return {
+        body: {
+          status: 'ok',
+          retcode: 0,
+          data: {
+            message: [{ type: 'forward', data: { id: 'RES_NAPCAT_API_01' } }],
+          },
+        },
+      };
+    },
+    'GET /get_forward_msg': ({ url }) => {
+      assert.equal(url.searchParams.get('id'), 'RES_NAPCAT_API_01');
+      return {
+        body: {
+          status: 'ok',
+          retcode: 0,
+          data: {
+            messages: [{ sender: { nickname: 'Alice' }, message: [{ type: 'text', data: { text: 'ok' } }] }],
+          },
+        },
+      };
+    },
+  });
+
+  const msgs = await api.getForwardMsg(-2147480009);
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].message[0].data.text, 'ok');
+  assert.equal(fetchImpl.calls.length, 2);
+  assert.deepEqual(failures(logger), []);
+});
+
+test('getForwardMsg 支持直接传入非数字 resId 字符串', async () => {
+  const { api, fetchImpl } = build({
+    'GET /get_forward_msg': ({ url }) => {
+      assert.equal(url.searchParams.get('id'), 'RES_DIRECT_99');
+      return {
+        body: {
+          status: 'ok',
+          retcode: 0,
+          data: { messages: [{ message: [{ type: 'text', data: { text: 'direct' } }] }] },
+        },
+      };
+    },
+  });
+
+  const msgs = await api.getForwardMsg('RES_DIRECT_99');
+  assert.equal(msgs.length, 1);
+  assert.equal(fetchImpl.calls.length, 1);
+});

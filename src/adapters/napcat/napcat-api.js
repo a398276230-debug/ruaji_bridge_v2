@@ -9,6 +9,26 @@
  */
 
 import { SendError } from '../../contracts/errors.js';
+import {
+  classifyForwardTarget,
+  extractForwardFromMessagePayload,
+  extractForwardNodesFromResponse,
+} from './forward-helper.js';
+
+function isOnebotEnvelopeOk(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  if ('retcode' in data && Number(data.retcode) !== 0) return false;
+  if ('status' in data) {
+    const s = String(data.status ?? '').toLowerCase();
+    if (s && s !== 'ok' && s !== 'async') return false;
+  }
+  return true;
+}
+
+function isEmptyForwardPayloadError(data) {
+  const msg = String(data?.message ?? data?.wording ?? data?.msg ?? '').toLowerCase();
+  return msg.includes('download forward message payload is empty');
+}
 
 export class NapcatApi {
   /**
@@ -236,12 +256,56 @@ export class NapcatApi {
     return data?.data?.messages ?? data?.data ?? [];
   }
 
-  /** 获取合并转发消息内容 */
+  /** 获取合并转发消息内容（兼容 SnowLuma 负数 message_id 先走 get_msg 取 resId） */
   async getForwardMsg(messageId) {
+    const target = classifyForwardTarget(messageId);
+    if (!target.id) return [];
+
+    const fetchByResId = async (resId, allowMessageIdFallback = true) => {
+      const byId = await this._request('get_forward_msg', { query: { id: resId } });
+      if (isOnebotEnvelopeOk(byId)) {
+        const nodes = extractForwardNodesFromResponse(byId);
+        if (nodes !== null) return nodes;
+      }
+      if (allowMessageIdFallback && !isEmptyForwardPayloadError(byId)) {
+        const byMid = await this._request('get_forward_msg', { query: { message_id: resId } });
+        if (isOnebotEnvelopeOk(byMid)) {
+          const nodes = extractForwardNodesFromResponse(byMid);
+          if (nodes !== null) return nodes;
+        }
+      }
+      return null;
+    };
+
+    if (target.isNonPositiveNumeric) {
+      const msg = await this.getMsg(target.id);
+      const extracted = extractForwardFromMessagePayload(msg);
+      if (extracted.inlineNodes) return extracted.inlineNodes;
+      if (extracted.resId) {
+        return (await fetchByResId(extracted.resId)) ?? [];
+      }
+      return (await fetchByResId(target.id, false)) ?? [];
+    }
+
+    if (!target.isNumeric) {
+      return (await fetchByResId(target.id, true)) ?? [];
+    }
+
     const data = await this._request('get_forward_msg', {
-      query: { message_id: messageId },
+      query: { message_id: target.id },
     });
-    return data?.data?.messages ?? data?.data ?? [];
+    if (isOnebotEnvelopeOk(data)) {
+      const nodes = extractForwardNodesFromResponse(data);
+      if (nodes !== null) return nodes;
+    }
+
+    const msg = await this.getMsg(target.id);
+    const extracted = extractForwardFromMessagePayload(msg);
+    if (extracted.inlineNodes) return extracted.inlineNodes;
+    if (extracted.resId) {
+      return (await fetchByResId(extracted.resId, extracted.resId !== target.id)) ?? [];
+    }
+    return [];
   }
 
   /** 语音转文字（官方 NT 接口） */
