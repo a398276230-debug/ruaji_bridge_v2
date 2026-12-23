@@ -220,3 +220,162 @@ test('busy + 主人消息 + redirect 成功：不打断、不排队、回执一�
   assert.equal(sessionStore.getBuffer(EXECUTION_KEY).pending.length, 0);
   assert.equal(acks.length, 1, '冷却期内不重复发回执');
 });
+
+test('busy + 主人消息 + redirect_not_accepted：不打断、不发并入回执、消息入队等下一轮', async () => {
+  const { inboundFlow, sessionStore, realDecisionFlow } = createTestInboundFlow('direct');
+  realDecisionFlow.modelRouter = {
+    redirect: async () => ({ ok: false, status: 409, code: 'redirect_not_accepted', detail: 'transition gap' }),
+  };
+
+  const controller = new AbortController();
+  sessionStore.beginExecution(EXECUTION_KEY, {
+    controller,
+    source: 'direct',
+    correlationId: 'busy-gap',
+    sessionKey: EXECUTION_KEY,
+    phase: 'generating',
+  });
+
+  const acks = [];
+  inboundFlow.commandFlow._reply = (inbound, text, command) => {
+    acks.push({ text, command });
+    return { handled: true, command };
+  };
+
+  await inboundFlow.handleEvent(
+    groupRawEvent({ messageId: 90020, userId: 10000001, nickname: 'ruaji', text: '间隙期补充消息' }),
+  );
+
+  assert.equal(controller.signal.aborted, false, 'redirect_not_accepted 不应打断当前轮');
+  assert.equal(acks.length, 0, '未并入当前轮时不发 redirect 并入回执');
+  const buf = sessionStore.getBuffer(EXECUTION_KEY);
+  assert.equal(buf.pending.length, 1, '主人消息应入队等当前轮结束后跟进');
+  assert.equal(buf.pending[0].inbound.text, '间隙期补充消息');
+});
+
+test('InboundFlow + ReplyFlow 阶段流转：preparing -> generating -> settling，前后置空窗不误杀', async () => {
+  const { ReplyFlow } = await import('../../src/orchestration/reply-flow.js');
+  const { EventBus } = await import('../../src/core/event-bus.js');
+  const { createTestLogger } = await import('../helpers.js');
+
+  const { inboundFlow, sessionStore, realDecisionFlow } = createTestInboundFlow('direct');
+  const phasesObserved = [];
+  let redirectCalls = 0;
+  realDecisionFlow.modelRouter = {
+    redirect: async () => {
+      redirectCalls += 1;
+      return { ok: true };
+    },
+  };
+
+  let releaseCollect;
+  const collectGate = new Promise((r) => { releaseCollect = r; });
+  let releaseGenerate;
+  const generateGate = new Promise((r) => { releaseGenerate = r; });
+  let releaseMeme;
+  const memeGate = new Promise((r) => { releaseMeme = r; });
+
+  const logger = createTestLogger();
+  const eventBus = new EventBus({ logger });
+  const replyConfig = { ...inboundFlow.config, model: { model: 'mock', stream: false } };
+  inboundFlow.contextFlow.collect = async () => {
+    phasesObserved.push(['collect', sessionStore.getActive(EXECUTION_KEY)?.phase]);
+    await collectGate;
+    return { blocks: [] };
+  };
+
+  const replyFlow = new ReplyFlow({
+    config: replyConfig,
+    eventBus,
+    contextFlow: { getAffectionContext: () => null },
+    modelRouter: {
+      generate: async () => {
+        phasesObserved.push(['generate', sessionStore.getActive(EXECUTION_KEY)?.phase]);
+        await generateGate;
+        return { rawText: '第一轮答复', latencyMs: 5 };
+      },
+    },
+    pipeline: { run: async (ctx) => ({ text: ctx.text, attachments: [], blocked: false }) },
+    sender: { enqueue: () => {}, hasPendingFor: () => false },
+    sessionStore,
+    memeMatcher: {
+      maybeAttach: async () => {
+        phasesObserved.push(['meme', sessionStore.getActive(EXECUTION_KEY)?.phase]);
+        await memeGate;
+        return null;
+      },
+    },
+    logger,
+  });
+  inboundFlow.replyFlow = replyFlow;
+
+  const waitPhase = async (expected) => {
+    for (let i = 0; i < 200; i += 1) {
+      if (sessionStore.getActive(EXECUTION_KEY)?.phase === expected) return;
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.equal(sessionStore.getActive(EXECUTION_KEY)?.phase, expected);
+  };
+
+  inboundFlow._buffer(
+    {
+      correlationId: 'turn-1',
+      messageId: 'm-1',
+      platform: 'qq',
+      messageType: 'group',
+      groupId: String(GROUP_ID),
+      userId: '2260757842',
+      sessionId: `qq:group:${GROUP_ID}`,
+      executionKey: EXECUTION_KEY,
+      text: '群友提问',
+      content: '群友提问',
+      flags: { isAtBot: true, isOwner: false },
+      sender: { displayName: '群友' },
+    },
+    { route: 'direct', triggerType: 'at' },
+  );
+  const runPromise = inboundFlow._runGeneration(EXECUTION_KEY);
+  await waitPhase('preparing');
+
+  // 1) preparing 空窗：主人发消息 -> queue，不调 redirect，不打断
+  await inboundFlow.handleEvent(
+    groupRawEvent({ messageId: 90031, userId: 10000001, nickname: 'ruaji', text: '前置补充' }),
+  );
+  assert.equal(sessionStore.getActive(EXECUTION_KEY)?.controller.signal.aborted, false);
+  assert.equal(redirectCalls, 0);
+  assert.equal(sessionStore.getBuffer(EXECUTION_KEY).pending.length, 1);
+
+  // 放行 collect -> 进入 generating
+  releaseCollect();
+  await waitPhase('generating');
+
+  // 2) generating 阶段：主人发消息 -> 正常调用 redirect
+  await inboundFlow.handleEvent(
+    groupRawEvent({ messageId: 90032, userId: 10000001, nickname: 'ruaji', text: '生成期补充' }),
+  );
+  assert.equal(redirectCalls, 1);
+  assert.equal(sessionStore.getActive(EXECUTION_KEY)?.controller.signal.aborted, false);
+
+  // 放行 generate -> 进入 settling（memeMatcher 阶段）
+  releaseGenerate();
+  await waitPhase('settling');
+
+  // 3) settling 空窗：主人发消息 -> queue，不调 redirect，不打断已生成回复
+  await inboundFlow.handleEvent(
+    groupRawEvent({ messageId: 90033, userId: 10000001, nickname: 'ruaji', text: '后置补充' }),
+  );
+  assert.equal(redirectCalls, 1, 'settling 阶段不应再调 redirect');
+  assert.equal(sessionStore.getActive(EXECUTION_KEY)?.controller.signal.aborted, false);
+  assert.equal(sessionStore.getBuffer(EXECUTION_KEY).pending.length, 2);
+
+  releaseMeme();
+  await runPromise;
+  const buf = sessionStore.getBuffer(EXECUTION_KEY);
+  if (buf.timer) { clearTimeout(buf.timer); buf.timer = null; }
+
+  assert.deepEqual(phasesObserved, [
+    ['collect', 'preparing'],
+    ['generate', 'generating'],
+    ['meme', 'settling'],
+  ]);
+});

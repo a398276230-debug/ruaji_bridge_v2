@@ -607,3 +607,92 @@ test('Golden fixture 的裁决结果符合预期', async () => {
     assert.equal(decision.route, fixture.expect.route, `${name} 的裁决应为 ${fixture.expect.route}`);
   }
 });
+
+test('redirect 返回 409 redirect_not_accepted（瞬态切换间隙）：转入 queue 排队，绝不硬打断', async () => {
+  const sessions = new SessionStore();
+  const flow = makeRedirectFlow({
+    ok: false,
+    status: 409,
+    code: 'redirect_not_accepted',
+    detail: 'Run did not accept redirect text',
+  });
+  const controller = new AbortController();
+  sessions.beginExecution('group_793019665', {
+    controller,
+    source: 'direct',
+    sessionKey: 'group_793019665',
+    phase: 'generating',
+  });
+  flow.sessions = sessions;
+
+  const owner = makeInbound({
+    userId: '10000001',
+    executionKey: 'group_793019665',
+    text: '等等补充一下',
+    flags: { isOwner: true },
+  });
+  const result = await flow.arbitrateConcurrency(owner, { route: ROUTES.DIRECT });
+
+  assert.equal(result.action, 'queue', 'redirect_not_accepted 应排队跟进而非硬打断');
+  assert.equal(controller.signal.aborted, false, 'redirect_not_accepted 绝不能 abort 当前轮');
+});
+
+test('在途轮处于前置 preparing 或后置 settling 空窗：主人补充直接 queue，不调 redirect 也不硬杀', async () => {
+  for (const phase of ['preparing', 'settling']) {
+    const sessions = new SessionStore();
+    let redirectCalls = 0;
+    const flow = makeFlow();
+    flow.modelRouter = {
+      redirect: async () => {
+        redirectCalls += 1;
+        return { ok: false, status: 409, code: 'no_active_run' };
+      },
+    };
+    flow.config = { ...flow.config, decision: { ...flow.config.decision, ownerRedirect: true } };
+    const controller = new AbortController();
+    sessions.beginExecution('group_793019665', {
+      controller,
+      source: 'direct',
+      sessionKey: 'group_793019665',
+      phase,
+    });
+    flow.sessions = sessions;
+
+    const owner = makeInbound({
+      userId: '10000001',
+      executionKey: 'group_793019665',
+      text: '顺便问一句',
+      flags: { isOwner: true },
+    });
+    const result = await flow.arbitrateConcurrency(owner, { route: ROUTES.DIRECT });
+
+    assert.equal(result.action, 'queue', `${phase} 阶段应 queue 排队`);
+    assert.equal(controller.signal.aborted, false, `${phase} 阶段不得硬打断当前轮`);
+    assert.equal(redirectCalls, 0, `${phase} 阶段尚未/已结束上游生成，不应徒劳调用 redirect`);
+  }
+});
+
+test('OpenAiCompatibleAdapter.redirect 透传 HTTP status 与 error.code', async () => {
+  const { OpenAiCompatibleAdapter } = await import('../../src/adapters/model/openai-compatible.js');
+  const adapter = new OpenAiCompatibleAdapter({
+    baseUrl: 'http://127.0.0.1:8646/v1',
+    model: 'hermes-agent',
+    apiKey: 'secret',
+    sessionHeader: 'X-Hermes-Session-Id',
+    fetchImpl: async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        error: { code: 'redirect_not_accepted', message: 'Run did not accept redirect text' },
+      }),
+    }),
+  });
+  const res = await adapter.redirect('group_793019665', '补充');
+  assert.deepEqual(res, {
+    ok: false,
+    status: 409,
+    code: 'redirect_not_accepted',
+    detail: 'Run did not accept redirect text',
+  });
+});
+

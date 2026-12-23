@@ -355,7 +355,7 @@ export class CommandFlow {
       if (typeof this.models?.stop === 'function') {
         try {
           const r = await this.models.stop(active.sessionKey ?? key, { timeoutMs: 2500 });
-          serverStopped = Boolean(r?.ok);
+          serverStopped = Boolean(r?.ok && r?.stopped !== false);
         } catch {
           // 网关未升级或网络抖动：本地 preempt + SSE 断连检测已兜底
         }

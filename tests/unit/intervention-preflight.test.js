@@ -25,7 +25,7 @@ test('redirect rejection actively stops Hermes before allowing replacement gener
   let finishStop;
   const stopped = new Promise((resolve) => { finishStop = resolve; });
   let stopCalls = 0;
-  ctx.flow.modelRouter.redirect = async () => ({ ok: false, code: 'redirect_not_accepted' });
+  ctx.flow.modelRouter.redirect = async () => ({ ok: false, status: 409, code: 'no_active_run' });
   ctx.flow.modelRouter.stop = async (key) => {
     assert.equal(key, 'original-run');
     stopCalls++;
@@ -39,6 +39,17 @@ test('redirect rejection actively stops Hermes before allowing replacement gener
   assert.equal(ctx.controller.signal.aborted, true);
   finishStop({ ok: true, stopped: true });
   assert.equal((await pending).action, 'preempt');
+});
+
+test('transient redirect_not_accepted (409) queues follow-up without stopping or preempting', async () => {
+  const ctx = setup(async () => response({ ok: true, allowed: true }));
+  let stopCalls = 0;
+  ctx.flow.modelRouter.redirect = async () => ({ ok: false, status: 409, code: 'redirect_not_accepted' });
+  ctx.flow.modelRouter.stop = async () => { stopCalls++; return { ok: true, stopped: true }; };
+  const result = await ctx.flow.arbitrateConcurrency(ctx.inbound);
+  assert.equal(result.action, 'queue');
+  assert.equal(stopCalls, 0);
+  assert.equal(ctx.controller.signal.aborted, false);
 });
 
 test('queued generation and concurrent messages wait for outstanding server stop', async () => {

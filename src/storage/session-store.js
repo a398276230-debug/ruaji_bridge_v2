@@ -193,7 +193,7 @@ export class SessionStore {
     return Boolean(active && !active.controller.signal.aborted);
   }
 
-  beginExecution(executionKey, { controller, source, correlationId, sessionKey, wake }) {
+  beginExecution(executionKey, { controller, source, correlationId, sessionKey, wake, phase }) {
     this.activeExecutions.set(executionKey, {
       controller,
       source: source ?? 'direct',
@@ -201,8 +201,27 @@ export class SessionStore {
       /** 该在途轮的模型会话键（redirect 目标），与 modelRequest.sessionKey 同源 */
       sessionKey: sessionKey ?? null,
       ...(wake ? { wake } : {}),
+      ...(phase ? { phase } : {}),
       startedAt: this.now(),
     });
+  }
+
+  /**
+   * 更新在途轮的执行阶段（preparing -> generating -> settling）。
+   * 只有当前登记的 controller/signal 才允许更新，避免旧轮覆盖新轮。
+   */
+  setExecutionPhase(executionKey, signalOrController, phase) {
+    const active = this.activeExecutions.get(executionKey);
+    if (!active) return false;
+    if (
+      signalOrController
+      && active.controller !== signalOrController
+      && active.controller.signal !== signalOrController
+    ) {
+      return false;
+    }
+    active.phase = phase;
+    return true;
   }
 
   /** 只有当前登记的 controller 才允许清理，避免误删后来者 */

@@ -638,6 +638,7 @@ export class InboundFlow {
       source: decision.route,
       correlationId: inbound.correlationId,
       sessionKey: inbound.executionKey,
+      phase: 'preparing',
     });
 
     // 门禁、去重、裁决与防抖均已通过；提示覆盖上下文、模型和分段投递。

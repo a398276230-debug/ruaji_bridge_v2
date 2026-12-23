@@ -118,6 +118,30 @@ test('后台任务完成 → 桥接取回唤醒回复并推给群聊（只推一
   }
 });
 
+test('普通 API 回复（internal_notification 且 API 不返回 display_metadata）不会被 wake-flow 复读', async () => {
+  const rows = [
+    { id: 1, role: 'user', content: '<lorebook-context>\n用户:3054039169\n</lorebook-context>\n摸摸，你现在能看见每楼的标记吗？',
+      display_kind: 'internal_notification', timestamp: sec(-60000) },
+    { id: 2, role: 'assistant', content: '看得一清二楚呀，上楼你是 §1§，我回你是 §2§。',
+      display_kind: null, timestamp: sec(-59000) },
+  ].map((row) => ({ ...row, session_id: GROUP_SESSION }));
+  const container = buildTestContainer({
+    configOverrides: { wakeDelivery: { enabled: true, maxAgeMs: 1800000 } },
+    routes: routesFor({
+      sessions: [sessionRow(GROUP_SESSION, { messageCount: 2 })],
+      byId: { [GROUP_SESSION]: rows },
+    }),
+  });
+  seedRunningCursor(container, GROUP_SESSION, 0, 0);
+  try {
+    await pollTwice(container);
+    assert.equal(container.sender.dryRunLog.length, 0, '普通回复不得被唤醒回推复读');
+    assert.equal(container.wakeCursorStore.getCursor(GROUP_SESSION).lastRowId, 2);
+  } finally {
+    container.cleanup();
+  }
+});
+
 test('wake response.notice：纯 MEDIA 回复仍投递 CQ 图片且不残留 MEDIA 标记', async () => {
   const container = buildTestContainer({
     configOverrides: { wakeDelivery: { enabled: true, maxAgeMs: 1800000 } },

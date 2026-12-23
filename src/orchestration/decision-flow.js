@@ -281,6 +281,17 @@ export class DecisionFlow {
       if (wake && (!wake.interactive || this.modelRouter?.getSessionId(key) !== wake.currentId)) {
         return { action: 'queue' };
       }
+      // 尚未进入上游 models.generate（contextFlow.collect / fastAck / handoff）或已结束
+      // models.generate 进入收尾（memeMatcher / _settleResponse / waitForDelivery）时，
+      // 服务端无活跃生成可 redirect，应排队跟进而不硬杀在途准备或已生成好的回复。
+      if (!wake && (active?.phase === 'preparing' || active?.phase === 'settling')) {
+        this.log.info('在途轮处于模型前后置窗口，管理者补充转入排队跟进不打断当前轮', {
+          correlationId: inbound.correlationId,
+          executionKey: key,
+          phase: active.phase,
+        });
+        return { action: 'queue' };
+      }
       if (this.config.decision.ownerRedirect !== false && this.modelRouter && redirectText) {
         let result;
         try {
@@ -301,16 +312,35 @@ export class DecisionFlow {
           return { action: 'awaiting', redirected: true };
         }
         if (wake || active?.waitingForOutput) return { action: 'queue' };
+        if (result.code === 'redirect_not_accepted' && (result.status == null || result.status === 409)) {
+          this.log.info('redirect 处于瞬态不可接管窗口（redirect_not_accepted），转入排队跟进不打断当前轮', {
+            correlationId: inbound.correlationId,
+            executionKey: key,
+            status: result.status ?? null,
+            code: result.code,
+            detail: result.detail ?? null,
+          });
+          return { action: 'queue' };
+        }
         this.log.info('redirect 未被接受，回退硬打断', {
           correlationId: inbound.correlationId,
           executionKey: key,
+          status: result.status ?? null,
           code: result.code ?? null,
           detail: result.detail ?? null,
         });
       }
       if (role === 'admin' && getIdentityRole(inbound.userId, this.config.identity) !== 'admin') return { action: 'drop' };
       if (!this.sessions.isBusy(key)) return { action: 'start' };
-      if (wake || active?.waitingForOutput || this.sessions.getActive(key) !== active) return { action: 'queue' };
+      if (
+        wake
+        || active?.waitingForOutput
+        || active?.phase === 'preparing'
+        || active?.phase === 'settling'
+        || this.sessions.getActive(key) !== active
+      ) {
+        return { action: 'queue' };
+      }
       const releaseStop = this.sessions.holdForStop(key);
       const preempted = this.sessions.preempt(
         key,
@@ -333,6 +363,7 @@ export class DecisionFlow {
         executionKey: key,
         preempted,
         serverStopAcknowledged: stopResult?.ok === true,
+        serverStopStopped: stopResult?.stopped === true,
         serverStopCode: stopResult?.code ?? null,
       });
       return { action: 'preempt' };

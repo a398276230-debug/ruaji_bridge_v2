@@ -258,17 +258,22 @@ export class ReplyFlow {
         }).messages;
       }
       if (signal?.aborted) return { status: 'preempted', segments: state.segments, response: null };
-      response = await this.models.generate(modelRequest, {
-        signal,
-        ...(handoff?.contextPrefix ? { maxRetries: 0 } : {}),
-        onToolProgress: isToolProgressEnabled(this.config, inbound) ? reportToolProgress : undefined,
-        onText: (chunk) => {
-          for (const segment of splitter.push(chunk)) {
-            // onText 是同步回调，这里不能 await；把每段的处理排进队列
-            this._enqueueSegment({ inbound, segment, state, isProactive, signal, response: null });
-          }
-        },
-      });
+      this.sessions?.setExecutionPhase?.(inbound.executionKey, signal, 'generating');
+      try {
+        response = await this.models.generate(modelRequest, {
+          signal,
+          ...(handoff?.contextPrefix ? { maxRetries: 0 } : {}),
+          onToolProgress: isToolProgressEnabled(this.config, inbound) ? reportToolProgress : undefined,
+          onText: (chunk) => {
+            for (const segment of splitter.push(chunk)) {
+              // onText 是同步回调，这里不能 await；把每段的处理排进队列
+              this._enqueueSegment({ inbound, segment, state, isProactive, signal, response: null });
+            }
+          },
+        });
+      } finally {
+        this.sessions?.setExecutionPhase?.(inbound.executionKey, signal, 'settling');
+      }
       handoff?.confirm?.();
     } catch (err) {
       // 异常/打断也要收束已排队的工作，不能在租约释放后才发送残留进度。

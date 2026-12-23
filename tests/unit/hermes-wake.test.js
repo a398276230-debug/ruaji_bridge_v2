@@ -88,11 +88,16 @@ test('resolveSessionTarget 沿 parent_session_id 回溯（压缩/轮换后的子
   assert.equal(resolveSessionTarget('qq_group_777_20260922_1#2', { byId: new Map() }), null);
 });
 
-test('isDetachedAnchorRow：display_kind 标记与信封前缀两种形状都认', () => {
+test('isDetachedAnchorRow：信封前缀与桥接自投递提示词两种形状才认', () => {
   assert.equal(isDetachedAnchorRow({ role: 'user', content: notice(), display_kind: null }), true);
   assert.equal(
-    isDetachedAnchorRow({ role: 'user', content: '随便什么', display_kind: INTERNAL_NOTIFICATION_DISPLAY_KIND }),
+    isDetachedAnchorRow({ role: 'user', content: '（内部机制提示，不需要回应这句话本身）后台任务完成', display_kind: INTERNAL_NOTIFICATION_DISPLAY_KIND }),
     true,
+  );
+  // Hermes 0.21.5 给所有 API 轮次都标 internal_notification；普通正文不再算锚点
+  assert.equal(
+    isDetachedAnchorRow({ role: 'user', content: '随便什么', display_kind: INTERNAL_NOTIFICATION_DISPLAY_KIND }),
+    false,
   );
   assert.equal(isDetachedAnchorRow({ role: 'user', content: '[CQ:at,qq=1] 你好' }), false);
   assert.equal(isDetachedAnchorRow({ role: 'assistant', content: notice() }), false);
@@ -122,6 +127,32 @@ test('普通用户轮 + assistant 回复不会被误当成通知', () => {
   const out = extractDetachedDeliveries(rows, { sessionId: 'qq_private_1_20260922_1' });
   assert.deepEqual(out.deliveries, []);
   assert.equal(out.nextRowId, 3);
+});
+
+test('Hermes session_authority 把普通 API 轮次标成 internal_notification 时不得误判为唤醒块', () => {
+  const admission = { gateway_input_owner: 'owner-1', submission_id: 'submission-1' };
+  const normal = userRow(1, '<lorebook-context>\n用户:3054039169\n</lorebook-context>\n摸摸', {
+    display_kind: INTERNAL_NOTIFICATION_DISPLAY_KIND,
+    display_metadata: admission,
+  });
+  assert.equal(isDetachedAnchorRow(normal), false);
+  // 管理 API 返回的行根本不带 display_metadata（字段缺失），同样不得误判
+  assert.equal(isDetachedAnchorRow({ ...normal, display_metadata: undefined }), false);
+  const out = extractDetachedDeliveries(
+    [normal, assistantRow(2, '看得一清二楚呀，上楼你是 §1§')],
+    { sessionId: 'qq_group_789159874_20261215_#02', lastRowId: 0, emitOpenBlocks: true },
+  );
+  assert.deepEqual(out.deliveries, [], '普通回复不能被 wake-flow 当成分体通知再投递');
+  assert.equal(out.nextRowId, 2);
+
+  // 真唤醒信封仍要认，哪怕它也带了 admission 元数据
+  assert.equal(isDetachedAnchorRow(userRow(3, notice(), {
+    display_kind: INTERNAL_NOTIFICATION_DISPLAY_KIND, display_metadata: admission,
+  })), true);
+  // 桥接自己 hermes_wake_turn 自投递的转述提示词仍要认
+  assert.equal(isDetachedAnchorRow(userRow(4, '（内部机制提示，不需要回应这句话本身）你之前派出的后台子任务已经跑完了', {
+    display_kind: INTERNAL_NOTIFICATION_DISPLAY_KIND, display_metadata: admission,
+  })), true);
 });
 
 test('未闭合的唤醒块：默认不投递，游标停在锚点之前（下一跳重读）', () => {

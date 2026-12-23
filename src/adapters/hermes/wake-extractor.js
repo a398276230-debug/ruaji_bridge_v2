@@ -173,15 +173,27 @@ export function resolveSessionTarget(sessionId, { byId, prefix = 'qq_', maxDepth
   return null;
 }
 
+/** 桥接自投递唤醒轮写入的提示词前缀（delegationRelay 默认文案 / 迟到回执转述） */
+const BRIDGE_RELAY_PROMPT_PREFIX = /^（内部(?:机制提示|迟到回执转述)/;
+
 /**
  * 这一行是不是「分体投递」的锚点行？
- *   - 带 internal_notification 标记（Hermes 主动标记的内部轮次）；或
- *   - user 行且正文以内部通知信封开头（自投递唤醒轮没有 display_kind 标记时的兜底）。
- *     信封前缀由 Hermes 自己的 format_process_notification 生成，普通 QQ 消息不会长这样。
+ *   - user 行且正文以内部通知信封开头（Hermes format_process_notification 生成）；或
+ *   - user 行带 internal_notification 标记且正文是桥接自己 hermes_wake_turn 自投递的转述提示词。
+ *
+ * ⚠️ Hermes 0.21.5 的 session_authority 会把**所有** API 轮次都标成
+ * display_kind=internal_notification（gateway/session_ingress.py:401 给每个 API 事件
+ * 置 event.internal=True），普通 QQ 消息因此也带这个标记；而 `/api/sessions/{id}/messages`
+ * 返回的行根本不带 display_metadata，不能靠它区分。若仍只看 display_kind，
+ * 每条正常回复都会被当成唤醒块再投递一遍（截图里的「引用自己的复读」）。
+ * 因此只按正文形状认：Hermes 进程完成信封 `[IMPORTANT:`，或桥接转述提示词前缀。
  */
 export function isDetachedAnchorRow(row) {
-  if (row?.display_kind === INTERNAL_NOTIFICATION_DISPLAY_KIND) return true;
-  return row?.role === 'user' && contentOf(row).trimStart().startsWith(NOTICE_ENVELOPE_PREFIX);
+  if (row?.role !== 'user') return false;
+  const content = contentOf(row).trimStart();
+  if (content.startsWith(NOTICE_ENVELOPE_PREFIX)) return true;
+  return row.display_kind === INTERNAL_NOTIFICATION_DISPLAY_KIND
+    && BRIDGE_RELAY_PROMPT_PREFIX.test(content);
 }
 
 /**
