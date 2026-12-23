@@ -46,9 +46,11 @@
     "model": "hermes-agent",
     "apiKeyEnv": "HERMES_API_KEY",
     "sessionHeader": "X-Hermes-Session-Id",
+    "sessionKeyHeader": "X-Hermes-Session-Key",
     "sessionPrefix": "qq_",
     "sessionCutoffHour": 7,
     "sessionRotationsPerDay": 1,
+    "sessionRotationEnabled": true,
     "timeoutMs": 1800000,
     "stream": true,
     "maxRetries": 0

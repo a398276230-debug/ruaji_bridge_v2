@@ -67,7 +67,8 @@ export class HandoffCoordinator {
   }
 
   start() {
-    if (this.timer !== null || this.config.handoff.enabled !== true) return;
+    if (this.timer !== null || this.config.handoff.enabled !== true
+      || this.config.model.sessionRotationEnabled === false) return;
     if (this.controller.signal.aborted) this.controller = new AbortController();
     const run = () => { void this.tick(); };
     this.timer = this.timers.setInterval(run, TICK_MS);
@@ -85,7 +86,8 @@ export class HandoffCoordinator {
   tick(now = this.now()) {
     if (this.runningTick) return this.runningTick;
     const signal = this.controller.signal;
-    if (signal.aborted || this.config.handoff.enabled !== true) return Promise.resolve();
+    if (signal.aborted || this.config.handoff.enabled !== true
+      || this.config.model.sessionRotationEnabled === false) return Promise.resolve();
     this.runningTick = Promise.resolve().then(() => this._tick(this._clock(now), signal)).catch((err) => {
       // 不记录模型响应内容或上游原始错误体。
       this.log.warn('会话交接巡检失败', { kind: err?.name });

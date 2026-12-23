@@ -108,9 +108,11 @@ export function createConfigApi(deps) {
           apiKeyMasked: maskSecret(config.secrets?.modelApiKey || rawConfig.model?.apiKey),
           hasApiKey: Boolean(config.secrets?.modelApiKey || rawConfig.model?.apiKey),
           sessionHeader: config.model?.sessionHeader ?? 'X-Hermes-Session-Id',
+          sessionKeyHeader: config.model?.sessionKeyHeader ?? null,
           sessionPrefix: config.model?.sessionPrefix ?? 'qq_',
           sessionCutoffHour: config.model?.sessionCutoffHour ?? 7,
           sessionRotationsPerDay: config.model?.sessionRotationsPerDay ?? 1,
+          sessionRotationEnabled: config.model?.sessionRotationEnabled !== false,
           timeoutMs: config.model?.timeoutMs ?? 1800000,
           stream: config.model?.stream !== false,
           maxRetries: config.model?.maxRetries ?? 0,
@@ -385,6 +387,16 @@ export function createConfigApi(deps) {
             errors.push(`每日会话轮转次数 非法: ${updates.model.sessionRotationsPerDay}（应为 1/2/3/4/6/8/12 之一）`);
           }
         }
+        if (updates.model.sessionRotationEnabled != null
+          && typeof updates.model.sessionRotationEnabled !== 'boolean') {
+          errors.push(`每日会话轮换开关 非法: ${updates.model.sessionRotationEnabled}（应为布尔值）`);
+        }
+        if (updates.model.sessionKeyHeader !== undefined
+          && updates.model.sessionKeyHeader !== null
+          && (typeof updates.model.sessionKeyHeader !== 'string' || !updates.model.sessionKeyHeader.trim()
+            || /[\r\n]/.test(updates.model.sessionKeyHeader) || updates.model.sessionKeyHeader.length > 128)) {
+          errors.push(`稳定会话作用域头名 非法: ${updates.model.sessionKeyHeader}（应为不超过 128 字符的 HTTP 头名或 null）`);
+        }
       }
 
       if (updates.napcat) {
@@ -533,9 +545,13 @@ export function createConfigApi(deps) {
           }
         }
         if (updates.model.sessionHeader) m.sessionHeader = updates.model.sessionHeader.trim();
+        if (updates.model.sessionKeyHeader !== undefined) {
+          m.sessionKeyHeader = updates.model.sessionKeyHeader === null ? null : updates.model.sessionKeyHeader.trim() || null;
+        }
         if (updates.model.sessionPrefix) m.sessionPrefix = updates.model.sessionPrefix.trim();
         if (updates.model.sessionCutoffHour != null) m.sessionCutoffHour = Number(updates.model.sessionCutoffHour);
         if (updates.model.sessionRotationsPerDay != null) m.sessionRotationsPerDay = Number(updates.model.sessionRotationsPerDay);
+        if (updates.model.sessionRotationEnabled != null) m.sessionRotationEnabled = updates.model.sessionRotationEnabled;
         if (updates.model.timeoutMs != null) m.timeoutMs = Number(updates.model.timeoutMs);
         if (updates.model.stream != null) m.stream = Boolean(updates.model.stream);
         diskConfig.model = m;
@@ -766,6 +782,14 @@ export function createConfigApi(deps) {
         config.model.sessionRotationsPerDay = diskConfig.model.sessionRotationsPerDay;
         // 轮转次数同理：构造时取好，必须热推给活着的实例
         if (modelAdapter) modelAdapter.sessionRotationsPerDay = diskConfig.model.sessionRotationsPerDay;
+      }
+      if (diskConfig.model?.sessionRotationEnabled != null) {
+        config.model.sessionRotationEnabled = diskConfig.model.sessionRotationEnabled;
+        if (modelAdapter) modelAdapter.sessionRotationEnabled = diskConfig.model.sessionRotationEnabled;
+      }
+      if (diskConfig.model?.sessionKeyHeader !== undefined) {
+        config.model.sessionKeyHeader = diskConfig.model.sessionKeyHeader;
+        if (modelAdapter) modelAdapter.sessionKeyHeader = diskConfig.model.sessionKeyHeader;
       }
       if (diskConfig.handoff !== undefined) {
         config.handoff = handoffConfig(diskConfig.handoff);

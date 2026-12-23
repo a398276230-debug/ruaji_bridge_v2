@@ -40,9 +40,11 @@ const DEFAULTS = {
     model: 'hermes-agent',
     apiKeyEnv: 'HERMES_API_KEY',
     sessionHeader: 'X-Hermes-Session-Id',
+    sessionKeyHeader: null,
     sessionPrefix: 'qq_',
     sessionCutoffHour: 7,
     sessionRotationsPerDay: 1,
+    sessionRotationEnabled: true,
     timeoutMs: 1800000,
     stream: true,
     maxRetries: 0,
@@ -354,8 +356,11 @@ const ENV_OVERRIDES = [
   ['RUAJI_V2_NAPCAT_HTTP_URL', 'napcat.httpUrl', String],
   ['RUAJI_V2_MODEL_BASE_URL', 'model.baseUrl', String],
   ['RUAJI_V2_MODEL_NAME', 'model.model', String],
+  ['RUAJI_V2_MODEL_SESSION_KEY_HEADER', 'model.sessionKeyHeader', String],
   ['RUAJI_V2_MODEL_SESSION_CUTOFF_HOUR', 'model.sessionCutoffHour', Number],
   ['RUAJI_V2_MODEL_SESSION_ROTATIONS_PER_DAY', 'model.sessionRotationsPerDay', Number],
+  ['RUAJI_V2_MODEL_SESSION_ROTATION_ENABLED', 'model.sessionRotationEnabled', (v) => /^(?:1|true|on|yes)$/i.test(v) ? true
+    : /^(?:0|false|off|no)$/i.test(v) ? false : v],
   ['RUAJI_V2_HANDOFF_ENABLED', 'handoff.enabled', (v) => /^(?:1|true|on|yes)$/i.test(v) ? true
     : /^(?:0|false|off|no)$/i.test(v) ? false : v],
   ['RUAJI_V2_HANDOFF_PREPARE_HOUR', 'handoff.prepareHour', Number],
@@ -489,6 +494,9 @@ export function validateHandoffConfig(handoff, model) {
     }
   }
   if (handoff.enabled === true) {
+    if (model.sessionRotationEnabled === false) {
+      errors.push('handoff 需要开启 model.sessionRotationEnabled');
+    }
     const { cutoff, deliver, leadMinutes } = handoffTimes(handoff, model);
     const periodMinutes = 1440 / Number(model.sessionRotationsPerDay ?? 1);
     if (!(leadMinutes > 0 && leadMinutes < periodMinutes)) {
@@ -592,6 +600,14 @@ function validate(config) {
     if (!Number.isInteger(n) || n < 1 || n > 12 || 24 % n !== 0) {
       errors.push(`model.sessionRotationsPerDay 非法: ${config.model.sessionRotationsPerDay}（应为 1/2/3/4/6/8/12 之一）`);
     }
+  }
+  if (typeof config.model.sessionRotationEnabled !== 'boolean') {
+    errors.push('model.sessionRotationEnabled 非法（应为布尔值）');
+  }
+  if (config.model.sessionKeyHeader != null
+    && (typeof config.model.sessionKeyHeader !== 'string' || !config.model.sessionKeyHeader.trim()
+      || /[\r\n]/.test(config.model.sessionKeyHeader) || config.model.sessionKeyHeader.length > 128)) {
+    errors.push('model.sessionKeyHeader 非法（应为不超过 128 字符的 HTTP 头名）');
   }
   if (!config.identity.robotId) errors.push('identity.robotId 缺失（缺了就无法过滤自身消息与判定 @）');
   if (!config.identity.ownerId) errors.push('identity.ownerId 缺失（缺了主人特权与打断特权都会失效）');

@@ -23,9 +23,11 @@ export class OpenAiCompatibleAdapter {
    * @param {string} opts.model
    * @param {string} [opts.apiKey]
    * @param {string} [opts.sessionHeader] 会话隔离头名，Hermes 用 X-Hermes-Session-Id
+   * @param {string} [opts.sessionKeyHeader] 稳定对话作用域头名，Hermes 用 X-Hermes-Session-Key
    * @param {string} [opts.sessionPrefix]
    * @param {number} [opts.sessionCutoffHour]  每日轮转分界整点（北京时间，默认 7）
    * @param {number} [opts.sessionRotationsPerDay]  每日轮转次数，须整除 24（默认 1）
+   * @param {boolean} [opts.sessionRotationEnabled]  是否启用每日会话轮转（默认 true；false 时保持同一会话直到 /new）
    * @param {number} [opts.timeoutMs]
    * @param {number} [opts.maxRetries=0]
    * @param {import('../../core/logger.js').Logger} [opts.logger]
@@ -38,6 +40,7 @@ export class OpenAiCompatibleAdapter {
     this.model = opts.model;
     this.apiKey = opts.apiKey ?? '';
     this.sessionHeader = opts.sessionHeader ?? null;
+    this.sessionKeyHeader = opts.sessionKeyHeader ?? null;
     this.sessionPrefix = opts.sessionPrefix ?? '';
     // 0 点是合法分界，不能用 `|| 7` 兜底（会把 0 和 "0" 一起吃掉）
     const cutoff = Number(opts.sessionCutoffHour);
@@ -47,6 +50,7 @@ export class OpenAiCompatibleAdapter {
     this.sessionRotationsPerDay = Number.isInteger(rotations) && rotations >= 1 && rotations <= 12 && 24 % rotations === 0
       ? rotations
       : 1;
+    this.sessionRotationEnabled = opts.sessionRotationEnabled !== false;
     this.timeoutMs = opts.timeoutMs ?? 1800000;
     this.maxRetries = opts.maxRetries ?? 0;
     this.log = opts.logger?.child({ component: 'model-adapter' }) ?? console;
@@ -65,6 +69,15 @@ export class OpenAiCompatibleAdapter {
   /** 会话名只允许安全字符，防止注入（迁移自 hermes_adapter.js:54-56） */
   static sanitizeSessionKey(key) {
     return String(key ?? '').replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 60);
+  }
+
+  /**
+   * 主对话的稳定作用域：私聊按 QQ 号、群聊按群号，和会随 /new 轮换的
+   * X-Hermes-Session-Id 分离。画像/表情匹配等 utility 会话不映射。
+   */
+  static getChatScopeKey(sessionKey) {
+    const match = /^(group|private)_([1-9]\d{0,19})$/.exec(String(sessionKey ?? '').trim());
+    return match ? `qq:${match[1]}:${match[2]}` : null;
   }
 
   /**
@@ -92,6 +105,15 @@ export class OpenAiCompatibleAdapter {
     const key = OpenAiCompatibleAdapter.sanitizeSessionKey(sessionKey);
     const currentTag = OpenAiCompatibleAdapter.getBusinessDateTag(now, this.sessionCutoffHour, this.sessionRotationsPerDay);
     const entry = this.sessionStore.get(key);
+    if (this.sessionRotationEnabled === false) {
+      if (entry?.sessionId) {
+        if (entry.persistent !== true) this.sessionStore.set(key, { ...entry, persistent: true });
+        return entry.sessionId;
+      }
+      const newId = `${this.sessionPrefix}${key}_${currentTag}`;
+      this.sessionStore.set(key, { tag: currentTag, sessionId: newId, counter: 1, persistent: true });
+      return newId;
+    }
     if (!entry || entry.tag !== currentTag) {
       const newId = `${this.sessionPrefix}${key}_${currentTag}`;
       this.sessionStore.set(key, { tag: currentTag, sessionId: newId, counter: 1 });
@@ -112,7 +134,9 @@ export class OpenAiCompatibleAdapter {
     const nextCounter = prevCounter + 1;
     const counterStr = String(nextCounter).padStart(2, '0');
     const newId = `${this.sessionPrefix}${key}_${currentTag}_#${counterStr}`;
-    this.sessionStore.set(key, { tag: currentTag, sessionId: newId, counter: nextCounter });
+    const next = { tag: currentTag, sessionId: newId, counter: nextCounter };
+    if (this.sessionRotationEnabled === false) next.persistent = true;
+    this.sessionStore.set(key, next);
     return newId;
   }
 
@@ -183,6 +207,10 @@ export class OpenAiCompatibleAdapter {
       const upstreamSessionId = modelRequest.sessionOverrideId
         || (modelRequest.sessionKey ? this.getSessionId(modelRequest.sessionKey) : null);
       if (upstreamSessionId) headers[this.sessionHeader] = upstreamSessionId;
+    }
+    if (this.sessionKeyHeader && modelRequest.sessionKey) {
+      const scopeKey = OpenAiCompatibleAdapter.getChatScopeKey(modelRequest.sessionKey);
+      if (scopeKey) headers[this.sessionKeyHeader] = scopeKey;
     }
 
     const body = {
@@ -453,6 +481,7 @@ export class OpenAiCompatibleAdapter {
       if (res.ok) return { ok: true, stopped: Boolean(data.stopped) };
       return {
         ok: false,
+        status: res.status,
         code: data.error?.code ?? `http_${res.status}`,
         detail: data.error?.message ?? `HTTP ${res.status}`,
       };
@@ -494,6 +523,7 @@ export class OpenAiCompatibleAdapter {
       if (res.ok && data.accepted) return { ok: true };
       return {
         ok: false,
+        status: res.status,
         code: data.error?.code ?? `http_${res.status}`,
         detail: data.error?.message ?? `HTTP ${res.status}`,
       };

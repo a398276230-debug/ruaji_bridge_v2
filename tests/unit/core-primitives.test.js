@@ -588,6 +588,57 @@ test('非法 sessionRotationsPerDay 回落为 1（tag 无周期后缀）', () =>
   assert.equal(adapter.getSessionId('group_1', t), 'qq_group_1_20260828');
 });
 
+test('关闭 sessionRotationEnabled 后跨日保持同一会话，/new 仍可切换', async () => {
+  const adapter = new OpenAiCompatibleAdapter({
+    sessionPrefix: 'qq_',
+    sessionHeader: 'X-Hermes-Session-Id',
+    sessionRotationEnabled: false,
+  });
+
+  const t1 = new Date('2026-08-28T12:00:00+08:00');
+  const id1 = adapter.getSessionId('group_793019665', t1);
+  assert.equal(id1, 'qq_group_793019665_20260828');
+
+  // 跨过 07:00 与跨日都不再自动换会话
+  assert.equal(adapter.getSessionId('group_793019665', new Date('2026-08-29T07:05:00+08:00')), id1);
+  assert.equal(adapter.getSessionId('group_793019665', new Date('2026-09-05T23:59:00+08:00')), id1);
+
+  const resetId = await adapter.resetSession('group_793019665', new Date('2026-09-06T12:00:00+08:00'));
+  assert.notEqual(resetId, id1);
+  assert.equal(adapter.getSessionId('group_793019665', new Date('2026-09-07T12:00:00+08:00')), resetId);
+});
+
+test('关闭轮转的会话映射不会被按日裁剪，重启后仍可恢复', () => {
+  const tmpCacheDir = path.join(ROOT, 'tests', 'fixtures', `tmp_cache_persistent_${Date.now()}`);
+  try {
+    const store = new ModelSessionStore({ cacheDir: tmpCacheDir, retainDays: 1 });
+    const adapter = new OpenAiCompatibleAdapter({
+      sessionPrefix: 'qq_',
+      sessionHeader: 'X-Hermes-Session-Id',
+      sessionRotationEnabled: false,
+      sessionStore: store,
+    });
+    const t = new Date('2026-08-28T12:00:00+08:00');
+    const id = adapter.getSessionId('private_3054039169', t);
+
+    // 另一个新会话写入更新的 tag，触发 store.prune()；持久会话必须保留。
+    const other = new OpenAiCompatibleAdapter({ sessionPrefix: 'qq_', sessionStore: store });
+    other.getSessionId('group_123', new Date('2026-09-10T12:00:00+08:00'));
+    assert.equal(adapter.getSessionId('private_3054039169', new Date('2026-09-11T12:00:00+08:00')), id);
+
+    const reloaded = new ModelSessionStore({ cacheDir: tmpCacheDir, retainDays: 1 });
+    const rebooted = new OpenAiCompatibleAdapter({
+      sessionPrefix: 'qq_',
+      sessionHeader: 'X-Hermes-Session-Id',
+      sessionRotationEnabled: false,
+      sessionStore: reloaded,
+    });
+    assert.equal(rebooted.getSessionId('private_3054039169', new Date('2026-09-12T12:00:00+08:00')), id);
+  } finally {
+    fs.rmSync(tmpCacheDir, { recursive: true, force: true });
+  }
+});
+
 test('sessionOverrideId 优先于 sessionKey 派生（唤醒自投递钉住已有会话）', async () => {
   const seen = [];
   const adapter = new OpenAiCompatibleAdapter({
@@ -619,6 +670,42 @@ test('sessionOverrideId 优先于 sessionKey 派生（唤醒自投递钉住已�
   assert.equal(seen[0].headers['X-Hermes-Session-Id'], 'qq_group_1_20260922_1');
   assert.equal(seen[0].body.hermes_wake_turn, true, '唤醒轮标记必须随请求体发出');
   assert.equal(seen[0].body.stream, false);
+});
+
+test('X-Hermes-Session-Key 按群/私聊稳定发送，utility 会话不发送', async () => {
+  const seen = [];
+  const adapter = new OpenAiCompatibleAdapter({
+    baseUrl: 'http://127.0.0.1:8646/v1',
+    model: 'hermes-agent',
+    sessionPrefix: 'qq_',
+    sessionHeader: 'X-Hermes-Session-Id',
+    sessionKeyHeader: 'X-Hermes-Session-Key',
+    sessionRotationEnabled: false,
+    fetchImpl: async (url, init) => {
+      seen.push(init.headers);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 'r1', choices: [{ message: { content: 'ok' } }], usage: {} }),
+        text: async () => '',
+      };
+    },
+  });
+  for (const sessionKey of ['group_1076958977', 'private_3054039169', 'memematch_util']) {
+    await adapter.generate({
+      correlationId: sessionKey,
+      model: 'hermes-agent',
+      messages: [{ role: 'user', content: 'hi' }],
+      sessionKey,
+      stream: false,
+      generation: {},
+    });
+  }
+  assert.equal(seen[0]['X-Hermes-Session-Key'], 'qq:group:1076958977');
+  assert.equal(seen[1]['X-Hermes-Session-Key'], 'qq:private:3054039169');
+  assert.equal(seen[2]['X-Hermes-Session-Key'], undefined);
+  assert.ok(seen[0]['X-Hermes-Session-Id']);
+  assert.ok(seen[1]['X-Hermes-Session-Id']);
 });
 
 test('ModelSessionStore 兼容周期后缀 tag：解析成功且不被 prune 当脏数据', () => {

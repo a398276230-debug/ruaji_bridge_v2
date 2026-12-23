@@ -33,7 +33,7 @@ function directory(t) {
 
 function fixture(t, { mode = 'immediate', rootDir = directory(t), seed = true, failure, model = {}, handoff = {} } = {}) {
   const config = loadConfig({ rootDir, env: {}, cliOverrides: {
-    mode: 'test', model: { stream: false, maxRetries: 2, ...model }, web: { enabled: false },
+    mode: 'test', model: { model: 'CATFREE/gpt-6.2-sol', stream: false, maxRetries: 2, ...model }, web: { enabled: false },
     identity: { ownerId: '888', robotId: '999' }, plugins: [],
     handoff: { enabled: true, deliverMode: mode, ...handoff },
   } });

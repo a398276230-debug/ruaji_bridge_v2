@@ -62,6 +62,7 @@ export class ModelSessionStore {
     const floor = newest - this.retainDays * DAY_MS;
     let dropped = 0;
     for (const [k, v] of this.sessions) {
+      if (v.persistent === true) continue;
       const ms = ModelSessionStore.tagToMs(v.tag);
       // tag 解析不出来的是脏数据，一并清掉
       if (Number.isNaN(ms) || ms < floor) {
@@ -89,6 +90,7 @@ export class ModelSessionStore {
             tag: String(v.tag),
             sessionId: String(v.sessionId),
             counter: Number.isInteger(v.counter) ? v.counter : 1,
+            ...(v.persistent === true ? { persistent: true } : {}),
           });
         }
       }
