@@ -8,7 +8,7 @@
  */
 
 import fs from 'node:fs';
-import { DEFAULTS, validateHandoffConfig } from '../../core/config.js';
+import { DEFAULTS, validateHandoffConfig, validateInlineImageConfig } from '../../core/config.js';
 import path from 'node:path';
 import { commandCatalog, normalizeAdminCommands } from '../../core/command-registry.js';
 import { normalizeRateLimitList, toConfigRateLimitEntry, normalizeGroupRateLimitList, toConfigGroupRateLimitEntry } from '../../core/rate-limit-policy.js';
@@ -143,13 +143,8 @@ export function createConfigApi(deps) {
               ?? '瑞姬去休息啦，{minutes}分钟再来找她吧',
           },
         },
-        context: {
-          totalCharacterBudget: config.context?.totalCharacterBudget ?? 12000,
-          perSourceCharacterBudget: config.context?.perSourceCharacterBudget ?? 4000,
-          collectTimeoutMs: config.context?.collectTimeoutMs ?? 5000,
-          // 默认 true（旧行为）：图片直接挂 image_url 多模态 parts
-          directMediaParts: config.context?.directMediaParts !== false,
-        },
+        context: Object.fromEntries(Object.entries(DEFAULTS.context).map(([key, fallback]) =>
+          [key, config.context?.[key] ?? fallback])),
         lorebook: {
           maintenanceHint: config.lorebook?.maintenanceHint ?? true,
           defaultTargetBook: config.lorebook?.defaultTargetBook ?? '',
@@ -295,6 +290,8 @@ export function createConfigApi(deps) {
       if (updates.handoff !== undefined && (!updates.handoff || typeof updates.handoff !== 'object' || Array.isArray(updates.handoff))) {
         errors.push('handoff 必须为配置对象');
       }
+
+      if (updates.context !== undefined) errors.push(...validateInlineImageConfig(updates.context));
 
       // 1. 基础校验
       const tp = updates.toolProgress;
@@ -637,11 +634,12 @@ export function createConfigApi(deps) {
           totalCharacterBudget: updates.context.totalCharacterBudget != null ? Number(updates.context.totalCharacterBudget) : (diskConfig.context?.totalCharacterBudget ?? 12000),
           perSourceCharacterBudget: updates.context.perSourceCharacterBudget != null ? Number(updates.context.perSourceCharacterBudget) : (diskConfig.context?.perSourceCharacterBudget ?? 4000),
           collectTimeoutMs: updates.context.collectTimeoutMs != null ? Number(updates.context.collectTimeoutMs) : (diskConfig.context?.collectTimeoutMs ?? 5000),
-          // 渲染层现读 config.context.directMediaParts，落盘 + 下面 Object.assign 即热生效
-          directMediaParts: updates.context.directMediaParts != null
-            ? Boolean(updates.context.directMediaParts)
-            : (diskConfig.context?.directMediaParts !== false),
         };
+        // 旧面板只发送开关。遗漏字段保留磁盘值，显式空串则清除前置文件。
+        for (const key of ['directMediaParts', 'inlineImageMaxBytes', 'inlineImageMaxTotalBase64Bytes',
+          'inlineImageMaxCount', 'inlineImagePromptFile']) {
+          if (Object.hasOwn(updates.context, key)) diskConfig.context[key] = updates.context[key];
+        }
       }
 
       if (updates.lorebook) {

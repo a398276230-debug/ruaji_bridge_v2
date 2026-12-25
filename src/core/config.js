@@ -198,6 +198,10 @@ const DEFAULTS = {
     perSourceCharacterBudget: 4000,
     collectTimeoutMs: 5000,
     directMediaParts: true,
+    inlineImageMaxBytes: 4 * 1024 * 1024, // 单张原文件
+    inlineImageMaxTotalBase64Bytes: 6 * 1024 * 1024, // 仅计 base64 正文，为 10 MB 请求留余量
+    inlineImageMaxCount: 10, // 直链与本地图片共享
+    inlineImagePromptFile: '', // 可选 UTF-8 文件，相对路径以桥接根目录为基准
   },
   lorebook: {
     maintenanceHint: true,
@@ -452,6 +456,8 @@ export function loadConfig({ rootDir, file = 'bridge.config.json', env = process
     portrayalApiKey: (config.portrayal?.apiKeyEnv ? env[config.portrayal.apiKeyEnv] : '') || fileConfig?.portrayal?.apiKey || '',
   };
 
+  // deepMerge 对未覆盖的分支保留引用；面板热更新不能改到 DEFAULTS。
+  if (config.context === DEFAULTS.context) config.context = { ...config.context };
   config.paths = resolvePaths(config, rootDir);
   validate(config);
   return config;
@@ -508,6 +514,29 @@ export function validateHandoffConfig(handoff, model) {
     if (model.provider !== 'openai-compatible' || String(model.sessionHeader).toLowerCase() !== 'x-hermes-session-id') {
       errors.push('handoff 需要 Hermes openai-compatible 模型及 X-Hermes-Session-Id 会话头');
     }
+  }
+  return errors;
+}
+
+// 启动与面板局部更新共用；只校验配置，不在这里访问前置文本文件。
+export function validateInlineImageConfig(context) {
+  if (!isPlainObject(context)) return ['context 必须为配置对象'];
+  const errors = [];
+  if (Object.hasOwn(context, 'directMediaParts') && typeof context.directMediaParts !== 'boolean') {
+    errors.push('context.directMediaParts 必须为布尔值');
+  }
+  for (const [key, max] of Object.entries({
+    inlineImageMaxBytes: 9_999_999,
+    inlineImageMaxTotalBase64Bytes: 9_999_999,
+    inlineImageMaxCount: 10,
+  })) {
+    if (Object.hasOwn(context, key) && (!Number.isSafeInteger(context[key]) || context[key] < 1 || context[key] > max)) {
+      errors.push(`context.${key} 必须是 1 到 ${max} 之间的整数`);
+    }
+  }
+  if (Object.hasOwn(context, 'inlineImagePromptFile') && (typeof context.inlineImagePromptFile !== 'string'
+    || /[\0\r\n]/.test(context.inlineImagePromptFile))) {
+    errors.push('context.inlineImagePromptFile 必须是单行路径字符串或空串');
   }
   return errors;
 }
@@ -612,7 +641,7 @@ function validate(config) {
   if (!config.identity.robotId) errors.push('identity.robotId 缺失（缺了就无法过滤自身消息与判定 @）');
   if (!config.identity.ownerId) errors.push('identity.ownerId 缺失（缺了主人特权与打断特权都会失效）');
   const handoffErrors = validateHandoffConfig(config.handoff, config.model);
-  errors.push(...handoffErrors);
+  errors.push(...handoffErrors, ...validateInlineImageConfig(config.context));
 
   if (!['at', 'name', 'both'].includes(config.wake.mode)) {
     errors.push(`wake.mode 非法: ${config.wake.mode}`);
