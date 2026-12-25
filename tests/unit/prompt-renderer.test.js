@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import {
   renderSystemText,
@@ -25,7 +27,7 @@ import { mergeBatch } from '../../src/orchestration/inbound-flow.js';
 import { SessionStore } from '../../src/storage/session-store.js';
 import { createContextBlock } from '../../src/contracts/context-block.js';
 import { createInboundMessage } from '../../src/contracts/messages.js';
-import { loadFixture } from '../helpers.js';
+import { loadFixture, makeTempDir, cleanupDir } from '../helpers.js';
 
 const IDENTITY = { ownerId: '10000001', robotId: '398276230', botName: '瑞姬' };
 
@@ -483,9 +485,17 @@ test('群聊上下文以 [最近群聊消息] 前缀注入 userContent', () => {
   assert.ok(out.startsWith('[最近群聊消息]\n[05:40:00] linyuan: 在吗\n\n[时间:'));
 });
 
-test('带图片时 userMessage 变成多模态 parts，优先用 URL', () => {
+function localImage(t) {
+  const dir = makeTempDir('prompt-image-');
+  t.after(() => cleanupDir(dir));
+  const file = path.join(dir, 'image.png');
+  fs.writeFileSync(file, Buffer.from('89504e470d0a1a0a', 'hex'));
+  return file;
+}
+
+test('带图片时 userMessage 变成多模态 parts，本地图片优先于 URL', t => {
   const inbound = makeInbound({
-    media: [{ kind: 'image', url: 'https://x/y.png', localPath: 'F:/a.png' }],
+    media: [{ kind: 'image', url: 'https://x/y.png', localPath: localImage(t) }],
   });
   const parts = renderUserMessage({ inbound, contextBlocks: [], identity: IDENTITY });
   assert.ok(Array.isArray(parts));
@@ -493,21 +503,21 @@ test('带图片时 userMessage 变成多模态 parts，优先用 URL', () => {
   // 图1 前紧邻一行归属说明牌（做法一：归属文本必须紧贴图片）
   assert.equal(parts[1].type, 'text');
   assert.ok(parts[1].text.startsWith('[图1:'));
-  assert.equal(parts[2].image_url.url, 'https://x/y.png');
+  assert.equal(parts[2].image_url.url, 'data:image/png;base64,iVBORw0KGgo=');
 });
 
-test('没有 URL 时退回本地 file URI', () => {
-  const inbound = makeInbound({ media: [{ kind: 'image', localPath: 'F:\\received_images\\a.png' }] });
+test('没有 URL 时本地图片仍内联，不生成 file URI', t => {
+  const inbound = makeInbound({ media: [{ kind: 'image', localPath: localImage(t) }] });
   const parts = renderUserMessage({ inbound, contextBlocks: [], identity: IDENTITY });
   assert.equal(parts[1].type, 'text');
-  assert.equal(parts[2].image_url.url, 'file:///F:/received_images/a.png');
+  assert.equal(parts[2].image_url.url, 'data:image/png;base64,iVBORw0KGgo=');
 });
 
 // ===== 做法一：图片归属说明牌 =====
 
-test('引用机器人自己的图：说明牌明示是你自己此前发送的', () => {
+test('引用机器人自己的图：说明牌明示是你自己此前发送的', t => {
   const inbound = makeInbound({
-    media: [{ kind: 'image', origin: 'quote', originAuthor: '瑞姬', originIsBot: true, localPath: 'F:/a.png' }],
+    media: [{ kind: 'image', origin: 'quote', originAuthor: '瑞姬', originIsBot: true, localPath: localImage(t) }],
   });
   const parts = renderUserMessage({ inbound, contextBlocks: [], identity: IDENTITY });
   const label = parts[1].text;
@@ -517,11 +527,11 @@ test('引用机器人自己的图：说明牌明示是你自己此前发送的',
   assert.equal(parts[2].type, 'image_url');
 });
 
-test('引用他人的图：说明牌标出原作者，且声明不是发送者附带的', () => {
+test('引用他人的图：说明牌标出原作者，且声明不是发送者附带的', t => {
   const inbound = makeInbound({
     userId: '2260757842',
     sender: { nickname: '御娘狼三千', card: '', displayName: '御娘狼三千' },
-    media: [{ kind: 'image', origin: 'quote', originAuthor: '羽莺1947III', originIsBot: false, localPath: 'F:/a.png' }],
+    media: [{ kind: 'image', origin: 'quote', originAuthor: '羽莺1947III', originIsBot: false, localPath: localImage(t) }],
   });
   const parts = renderUserMessage({ inbound, contextBlocks: [], identity: IDENTITY });
   const label = parts[1].text;
@@ -553,7 +563,7 @@ test('没有归属信息的图退回通用说明牌，不丢图也不空编号',
   const inbound = makeInbound({
     media: [
       { kind: 'image', url: 'https://x/1.png' },
-      // 既无 URL 也无本地路径：图挂不进 parts，说明牌跟着跳过，编号不断档
+      // 既无 URL 也无本地路径：仅在正文说明不可用，不占实际挂图的编号
       { kind: 'image' },
       { kind: 'image', url: 'https://x/2.png' },
     ],
@@ -784,10 +794,10 @@ test('deferred 图片不挂多模态 parts，改为工具拉取提示', () => {
   assert.ok(out.includes('get_image_detail(file=A.png)'));
 });
 
-test('deferred 图与已落盘图混排：只挂已落盘那张，提示里带 deferred 的 fileId', () => {
+test('deferred 图与已落盘图混排：只挂已落盘那张，提示里带 deferred 的 fileId', t => {
   const inbound = makeInbound({
     media: [
-      { kind: 'image', localPath: 'F:/received_images/a.png', origin: 'message', originAuthor: '甲' },
+      { kind: 'image', localPath: localImage(t), origin: 'message', originAuthor: '甲' },
       { kind: 'image', deferred: true, localPath: null, url: 'https://x/y.png', fileId: 'B.png' },
     ],
   });
@@ -814,8 +824,8 @@ test('deferred 文件提示带 file_id / busid 与群文件工具用法', () => 
   assert.ok(out.includes('Player.log'));
 });
 
-test('没有 deferred 项时 Prompt 一字不变（不改动私聊/唤醒消息）', () => {
-  const inbound = makeInbound({ media: [{ kind: 'image', localPath: 'F:/a.png' }] });
+test('没有 deferred 项时 Prompt 一字不变（不改动私聊/唤醒消息）', t => {
+  const inbound = makeInbound({ media: [{ kind: 'image', localPath: localImage(t) }] });
   const out = renderUserMessage({ inbound, contextBlocks: [], identity: IDENTITY });
   assert.ok(!JSON.stringify(out).includes('未下载的媒体'));
 });
@@ -943,8 +953,9 @@ test('/see 与 deferred 混排：已落盘图给路径，未落盘图仍走回�
   assert.ok(out.endsWith(SEE_MODE_NOTICE));
 });
 
-test('directMediaParts=true 且未命中 /see 时照旧走多模态 parts（回归）', () => {
-  const inbound = seeInbound({ text: '这张图好看吗', content: '这张图好看吗' });
+test('directMediaParts=true 且未命中 /see 时照旧走多模态 parts（回归）', t => {
+  const inbound = seeInbound({ text: '这张图好看吗', content: '这张图好看吗',
+    media: [{ kind: 'image', localPath: localImage(t) }] });
   const out = renderUserMessage({ inbound, contextBlocks: [], identity: IDENTITY, directMediaParts: true });
   assert.ok(Array.isArray(out), '默认行为不变：有图就是多模态 parts');
   assert.ok(JSON.stringify(out).includes('image_url'));

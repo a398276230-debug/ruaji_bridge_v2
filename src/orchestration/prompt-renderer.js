@@ -15,6 +15,7 @@ import { TRIGGER_TYPES } from '../contracts/capabilities.js';
 import { MESSAGE_TYPES } from '../contracts/messages.js';
 import { getIdentityRole } from '../core/permission-policy.js';
 import { SEE_MODE_NOTICE, isSeeCommand } from '../core/see-command.js';
+import { inlineImageBudget, isRemoteImageUrl, readInlineImagePrompt, tryEncodeLocalImageDataUrl } from './inline-image.js';
 
 /** 三段固定的交互情境提示（bridge.js:769-774），仅群聊注入 */
 export const TRIGGER_NOTICES = Object.freeze({
@@ -372,8 +373,8 @@ export function renderUserContent({ inbound, contextBlocks, identity }) {
  * 多模态用户消息：有本地图片时转成 OpenAI content parts。
  * 动态上下文置顶于用户消息最前部，保持 systemText 纯净。
  *
- * 旧 Bridge 优先用 URL 省 token（bridge.js:898-908）。v2 保留这个偏好，
- * 但同时把本地绝对路径挂在 metadata 里（附录 2），让模型侧工具能直接读文件。
+ * 优先内联已落盘的图片；只有没有本地副本时才接受 HTTP(S) 直链。
+ * 本地文件不可用或超预算时只给工具提示，不让接收端尝试下载同一张图。
  *
  * 每张图片紧前面插一行归属说明牌（imageOriginLabel）。多模态请求里 image part
  * 不带任何元数据，模型对 user turn 里图片的默认认知就是"发消息的人发来的"；
@@ -395,8 +396,11 @@ export function renderUserMessage({
   identity,
   triggerType,
   affectionContext,
-  /** 是否把已落盘图片直接以 image_url 多模态 part 挂进请求；false = 只给路径与工具提示 */
-  directMediaParts = true,
+  context = {},
+  rootDir,
+  logger,
+  // 兼容直接传开关的旧调用方。
+  directMediaParts = context.directMediaParts ?? true,
 }) {
   const content = renderUserContent({ inbound, contextBlocks, identity });
   const dynamicContext = renderDynamicContext({ inbound, contextBlocks, triggerType, affectionContext, identity });
@@ -413,7 +417,7 @@ export function renderUserMessage({
   const seeMode = isSeeCommand(inbound, { botName: identity?.botName });
 
   // 关闭直挂多模态，或命中 /see：一张 image_url 都不推，改成路径 + 工具提示
-  if (directMediaParts === false || seeMode) {
+  if (directMediaParts !== true || seeMode) {
     const toolHint = renderAttachedMediaToolHint(images);
     if (toolHint) text = `${text}\n\n${toolHint}`;
     // 强指令必须排在最后：模型对末尾指令的执行率最高
@@ -423,46 +427,56 @@ export function renderUserMessage({
 
   if (images.length === 0) return text;
 
-  const parts = [{ type: 'text', text }];
+  const budget = inlineImageBudget(context);
+  const parts = [];
+  const fallbackImages = [];
   let attached = 0;
   for (const image of images) {
-    const url = image.url
-      ? image.url
-      : image.localPath
-        ? `file:///${image.localPath.replace(/\\/g, '/')}`
-        : null;
-    // 既无 URL 也无本地路径的图挂不进 parts，说明牌跟着一起跳过，保证编号与实际图片一一对应
-    if (!url) continue;
+    let url;
+    if (image.localPath) {
+      const encoded = tryEncodeLocalImageDataUrl(image, budget);
+      if (encoded.ok) {
+        url = encoded.dataUrl;
+        budget.remainingBase64Bytes -= encoded.base64Bytes;
+      }
+    } else if (budget.remainingCount > 0 && isRemoteImageUrl(image.url)) {
+      url = image.url;
+    }
+    if (!url) {
+      fallbackImages.push(image);
+      continue;
+    }
     parts.push({ type: 'text', text: imageOriginLabel(image, attached) });
     parts.push({ type: 'image_url', image_url: { url } });
+    budget.remainingCount -= 1;
     attached += 1;
   }
-  return parts;
+  // 已挂图片从 1 连续编号，剩余图片的工具提示接着编号，不与实图重名。
+  const hint = renderAttachedMediaToolHint(fallbackImages, { startIndex: attached, includeUnavailable: true });
+  if (hint) text += `\n\n${hint}`;
+  if (!attached) return text;
+  const prefix = readInlineImagePrompt(context.inlineImagePromptFile, rootDir, logger);
+  return [{ type: 'text', text: prefix ? `${prefix}\n\n${text}` : text }, ...parts];
 }
 
 /**
- * 已落盘图片的「按需查看」提示（config.context.directMediaParts=false 时使用）。
+ * 已落盘图片的「按需查看」提示（关闭直挂、/see 或部分图片回退时使用）。
  *
- * 不把图片挂进多模态 parts，只报本地绝对路径（无本地副本时退回直链），并明确
- * 指示模型需要看图时自己调 vision_analyze —— 图片此时只是工具调用的输入，绕开了
- * 主模型输入端的图片内容安全审核。归属说明牌一并保留，引用转发来的图仍能被正确
- * 归属。无本地路径/直链的图跳过（与 parts 路径「挂不上就跳过说明牌」同口径）。
+ * 仅报告位置和归属。纯文本模式沿用原规则跳过无位置的图片；直挂失败时则
+ * 明确说明图片不可用，不把非法协议或整段 data URL 当作下载链接塞进正文。
  *
  * @param {object[]} images 已排除 deferred 的 media item
  * @returns {string} 没有可提示的图时返回空串，Prompt 一字不变
  */
-export function renderAttachedMediaToolHint(images) {
-  const items = (images ?? []).filter((m) => m && (m.localPath || m.url));
+export function renderAttachedMediaToolHint(images, { startIndex = 0, includeUnavailable = false } = {}) {
+  const items = (images ?? []).filter((m) => m && (includeUnavailable || m.localPath || m.url));
   if (!items.length) return '';
 
   const lines = items.map((image, index) => {
-    let detail;
-    if (image.localPath) {
-      detail = `本地绝对路径: ${image.localPath}`;
-    } else {
-      detail = `下载直链: ${image.url}`;
-    }
-    return `- ${imageOriginLabel(image, index)} ${detail}；若需查看图片内容，请自行调用 vision_analyze 图片分析工具读取后分析，不要凭空猜测`;
+    const label = imageOriginLabel(image, startIndex + index);
+    if (!image.localPath && !isRemoteImageUrl(image.url)) return `- ${label} 无可用图片地址，请勿猜测内容`;
+    const detail = image.localPath ? `本地绝对路径: ${image.localPath}` : `下载直链: ${image.url}`;
+    return `- ${label} ${detail}；若需查看图片内容，请自行调用 vision_analyze 图片分析工具读取后分析，不要凭空猜测`;
   });
 
   return [
