@@ -282,6 +282,106 @@ test('工具进度前端实际回显与保存：分隔符、空项、布尔值�
   assert.equal(errors.length, 6);
 });
 
+test('context 内联图片与前置文本配置：HTML 控件、默认/自定义回显、空串清理与前端数字校验', async () => {
+  const html = fs.readFileSync(new URL('../../src/web/public/index.html', import.meta.url), 'utf8');
+  const app = fs.readFileSync(new URL('../../src/web/public/app.js', import.meta.url), 'utf8');
+  assert.ok(html.includes('id="cfg-context-direct-parts"'));
+  assert.match(html, /type="number"\s+id="cfg-context-inline-image-max-bytes"\s+min="1"\s+max="9999999"/);
+  assert.match(html, /type="number"\s+id="cfg-context-inline-image-max-total-base64-bytes"\s+min="1"\s+max="9999999"/);
+  assert.match(html, /type="number"\s+id="cfg-context-inline-image-max-count"\s+min="1"\s+max="10"/);
+  assert.match(html, /type="text"\s+id="cfg-context-inline-image-prompt-file"/);
+
+  const nodes = new Map();
+  const $ = (selector) => {
+    if (!nodes.has(selector)) nodes.set(selector, {
+      _value: '', get value() { return this._value; }, set value(value) { this._value = String(value); },
+      checked: false, disabled: false, replaceChildren() {},
+    });
+    return nodes.get(selector);
+  };
+  const errors = [];
+  const submissions = [];
+  let config = { handoff: { ...DEFAULTS.handoff } };
+  const vmCtx = vm.createContext({
+    $, esc: (s) => s, formatRateLimitEntry: String, formatGroupRateLimitEntry: String,
+    document: { querySelectorAll: () => [] },
+    toast: (message, error) => { if (error) errors.push(message); },
+    api: async (url, opts) => {
+      if (opts?.method === 'PUT') {
+        submissions.push(JSON.parse(JSON.stringify(opts.body)));
+        config = opts.body;
+        return { ok: true };
+      }
+      if (url === '/api/host/memes/settings') return { ok: false };
+      return { config, commands: [], configFile: 'test-config.json' };
+    },
+  });
+  vm.runInContext(app.slice(app.indexOf('let loadedConfigData = null;'), app.indexOf('async function testModelConnection(')), vmCtx);
+
+  await vmCtx.renderSettings();
+  assert.equal($('#cfg-context-direct-parts').checked, true);
+  assert.equal($('#cfg-context-inline-image-max-bytes').value, '4194304');
+  assert.equal($('#cfg-context-inline-image-max-total-base64-bytes').value, '6291456');
+  assert.equal($('#cfg-context-inline-image-max-count').value, '10');
+  assert.equal($('#cfg-context-inline-image-prompt-file').value, '');
+
+  $('#cfg-context-inline-image-max-bytes').value = '1048576';
+  $('#cfg-context-inline-image-max-total-base64-bytes').value = '2097152';
+  $('#cfg-context-inline-image-max-count').value = '3';
+  $('#cfg-context-inline-image-prompt-file').value = '  prompts/image-turn.txt  ';
+  await vmCtx.saveSettings();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(submissions[0].context, {
+    totalCharacterBudget: 12000,
+    perSourceCharacterBudget: 4000,
+    directMediaParts: true,
+    inlineImageMaxBytes: 1048576,
+    inlineImageMaxTotalBase64Bytes: 2097152,
+    inlineImageMaxCount: 3,
+    inlineImagePromptFile: 'prompts/image-turn.txt',
+  });
+  assert.equal($('#cfg-context-inline-image-max-bytes').value, '1048576');
+  assert.equal($('#cfg-context-inline-image-prompt-file').value, 'prompts/image-turn.txt');
+
+  // 留空保存：数字字段回退默认值，路径字段显式传 "" 以便清除磁盘值
+  $('#cfg-context-inline-image-max-bytes').value = ' ';
+  $('#cfg-context-inline-image-max-total-base64-bytes').value = '';
+  $('#cfg-context-inline-image-max-count').value = '';
+  $('#cfg-context-inline-image-prompt-file').value = '   ';
+  await vmCtx.saveSettings();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(submissions[1].context, {
+    totalCharacterBudget: 12000,
+    perSourceCharacterBudget: 4000,
+    directMediaParts: true,
+    inlineImageMaxBytes: 4194304,
+    inlineImageMaxTotalBase64Bytes: 6291456,
+    inlineImageMaxCount: 10,
+    inlineImagePromptFile: '',
+  });
+
+  // 非法值（0 / 负数 / 小数 / 超上限 / 非数字）前端直接拦截，不静默吞掉
+  for (const [maxBytes, totalB64, maxCount] of [
+    ['0', '6291456', '10'],
+    ['10000000', '6291456', '10'],
+    ['1.5', '6291456', '10'],
+    ['abc', '6291456', '10'],
+    ['4194304', '0', '10'],
+    ['4194304', '10000000', '10'],
+    ['4194304', '6291456', '0'],
+    ['4194304', '6291456', '11'],
+    ['4194304', '6291456', '-1'],
+  ]) {
+    $('#cfg-context-inline-image-max-bytes').value = maxBytes;
+    $('#cfg-context-inline-image-max-total-base64-bytes').value = totalB64;
+    $('#cfg-context-inline-image-max-count').value = maxCount;
+    await vmCtx.saveSettings();
+    assert.equal(submissions.length, 2, `非法输入 [${maxBytes}, ${totalB64}, ${maxCount}] 不应提交`);
+    assert.equal($('#cfg-save').disabled, false);
+  }
+  assert.equal(errors.length, 9);
+});
+
 test('每日会话交接配置：默认回显、null/自定义时间、部分更新与持久化', async () => {
   await withPanel({}, async ({ container, base, get }) => {
     const put = (body) => fetch(`${base}/api/config`, {

@@ -1881,6 +1881,16 @@ function nullableHandoffInt(value, label, max) {
   return number;
 }
 
+function parseBoundedPositiveInt(value, label, max, fallback) {
+  const text = String(value ?? '').trim();
+  if (text === '') return fallback;
+  const number = Number(text);
+  if (!Number.isSafeInteger(number) || number < 1 || number > max) {
+    throw new Error(`${label}应为 1-${max} 的整数`);
+  }
+  return number;
+}
+
 function formatHandoffClock(minutes) {
   const normalized = ((minutes % 1440) + 1440) % 1440;
   return `${String(Math.floor(normalized / 60)).padStart(2, '0')}:${String(normalized % 60).padStart(2, '0')}`;
@@ -2048,6 +2058,10 @@ async function renderSettings() {
   $('#cfg-context-source-budget').value = d.config.context?.perSourceCharacterBudget ?? 4000;
   // 默认勾选（＝直挂多模态，旧行为）；只有显式保存成 false 才取消勾选
   $('#cfg-context-direct-parts').checked = d.config.context?.directMediaParts !== false;
+  $('#cfg-context-inline-image-max-bytes').value = d.config.context?.inlineImageMaxBytes ?? 4194304;
+  $('#cfg-context-inline-image-max-total-base64-bytes').value = d.config.context?.inlineImageMaxTotalBase64Bytes ?? 6291456;
+  $('#cfg-context-inline-image-max-count').value = d.config.context?.inlineImageMaxCount ?? 10;
+  $('#cfg-context-inline-image-prompt-file').value = d.config.context?.inlineImagePromptFile ?? '';
 
   // 6. NapCat 与运行模式
   $('#cfg-mode').value = d.config.mode ?? 'live';
@@ -2133,6 +2147,29 @@ async function saveSettings() {
       deliverMode: $('#cfg-handoff-deliver-mode').value,
       retainDays,
     };
+
+    const inlineImageMaxBytes = parseBoundedPositiveInt(
+      $('#cfg-context-inline-image-max-bytes').value,
+      '单图原文件上限',
+      9999999,
+      4194304,
+    );
+    const inlineImageMaxTotalBase64Bytes = parseBoundedPositiveInt(
+      $('#cfg-context-inline-image-max-total-base64-bytes').value,
+      '单轮 Base64 总上限',
+      9999999,
+      6291456,
+    );
+    const inlineImageMaxCount = parseBoundedPositiveInt(
+      $('#cfg-context-inline-image-max-count').value,
+      '单轮最多内联张数',
+      10,
+      10,
+    );
+    const inlineImagePromptFile = $('#cfg-context-inline-image-prompt-file').value.trim();
+    if (/[\0\r\n]/.test(inlineImagePromptFile)) {
+      throw new Error('图片轮前置文本文件路径必须是单行字符串');
+    }
 
     const payload = {
       handoff,
@@ -2231,6 +2268,10 @@ async function saveSettings() {
         totalCharacterBudget: Number($('#cfg-context-total-budget').value) || 12000,
         perSourceCharacterBudget: Number($('#cfg-context-source-budget').value) || 4000,
         directMediaParts: $('#cfg-context-direct-parts').checked,
+        inlineImageMaxBytes,
+        inlineImageMaxTotalBase64Bytes,
+        inlineImageMaxCount,
+        inlineImagePromptFile,
       },
       lorebook: {
         ...(loadedConfigData?.lorebook || {}),

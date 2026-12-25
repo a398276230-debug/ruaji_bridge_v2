@@ -1008,6 +1008,26 @@
               </label>
               <span class="field-desc" style="margin-left:26px">关闭可规避 Google 等主模型输入端的内容安全拦截（图片直传进上下文会触发 Prohibited Use 报错）；关闭后图片仅作为工具调用输入，由模型需要时主动读图</span>
             </div>
+            <div class="field-row">
+              <label>单图原文件上限 (字节)
+                <input type="number" id="cfg-context-inline-image-max-bytes" min="1" max="9999999" step="1" placeholder="4194304">
+                <span class="field-desc">1-9999999 字节（默认 4194304，即 4 MiB）；单张原文件超限则回退为本地路径提示</span>
+              </label>
+              <label>单轮 Base64 总上限 (字节)
+                <input type="number" id="cfg-context-inline-image-max-total-base64-bytes" min="1" max="9999999" step="1" placeholder="6291456">
+                <span class="field-desc">1-9999999 字节（默认 6291456，即 6 MiB）；仅计单轮图片 Base64 正文总字节</span>
+              </label>
+            </div>
+            <div class="field-row">
+              <label>单轮最多内联张数
+                <input type="number" id="cfg-context-inline-image-max-count" min="1" max="10" step="1" placeholder="10">
+                <span class="field-desc">1-10 张（默认 10）；本地图片与远程直链共享单轮最多挂图张数</span>
+              </label>
+              <label>图片轮前置文本文件路径
+                <input type="text" id="cfg-context-inline-image-prompt-file" placeholder="留空不注入（支持绝对路径或相对桥接根目录路径）">
+                <span class="field-desc">留空表示不注入；支持绝对路径或相对桥接根目录的 UTF-8 文件路径，仅在实际挂入图片时前置到 user 消息首段</span>
+              </label>
+            </div>
           </div>
         </div>
 
