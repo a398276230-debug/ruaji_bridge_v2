@@ -132,4 +132,17 @@ export class HermesSessionApi {
       query: { order, limit },
     });
   }
+
+  /** GET /api/commands —— 动态读取 Hermes 原生与插件斜杠指令清单 */
+  fetchCommands({ supportedOnly = false } = {}) {
+    return this._get('/api/commands', {
+      query: supportedOnly ? { supported_only: '1' } : undefined,
+      timeoutMs: 5000,
+    });
+  }
+
+  /** POST /api/commands/execute —— 在指定会话作用域执行 Hermes 斜杠指令 */
+  executeCommand(payload, { timeoutMs = 30000, signal } = {}) {
+    return this._request('/api/commands/execute', { body: payload, timeoutMs, signal });
+  }
 }

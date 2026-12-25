@@ -32,6 +32,14 @@ import { ProcessProbe } from '../adapters/pi/process-probe.js';
 import { segmentsToText } from '../adapters/napcat/cq.js';
 import { isLoopback } from '../plugins/manifest-loader.js';
 import { findCommand } from '../core/command-registry.js';
+import {
+  BRIDGE_UNSUPPORTED_HERMES_HINTS,
+  canUseHermesCommand,
+  deriveHermesScopeKey,
+  indexHermesCommands,
+  requiredRoleForHermesInvocation,
+  splitSlashCommand,
+} from '../core/hermes-command-map.js';
 import { sendLaneKey } from './session-send-queue.js';
 
 /**
@@ -167,6 +175,7 @@ export class CommandFlow {
     this.log = opts.logger?.child({ component: 'command-flow' }) ?? console;
     this.hostUrl = opts.config?.unifiedHost?.baseUrl || '';
     this.commandCache = { entries: [], expiresAt: 0, pending: null };
+    this.hermesCommandCache = { index: indexHermesCommands(), expiresAt: 0, pending: null };
     this.fetch = opts.fetchImpl ?? globalThis.fetch;
   }
 
@@ -249,6 +258,9 @@ export class CommandFlow {
       (text.startsWith(name) && /^\s/.test(text.slice(name.length))));
     const role = getIdentityRole(inbound.userId, this.config.identity);
     if (!matches.length) {
+      if (cmd.startsWith('/') && !reserved) {
+        return this._handleHermesCommand(inbound, cmd, role);
+      }
       return role === 'owner' ? { handled: false, command: null } : this._deny(inbound, cmd);
     }
     const command = cmd[0] + matches[0].name;
@@ -275,6 +287,197 @@ export class CommandFlow {
       this.log.warn('垫片命令中继失败', { correlationId: inbound.correlationId, command });
     }
     return { handled: true, command };
+  }
+
+  async _hermesCommands() {
+    const cache = this.hermesCommandCache;
+    if (!this.hermesApi?.available || typeof this.hermesApi.fetchCommands !== 'function') {
+      return cache.index;
+    }
+    if (Date.now() < cache.expiresAt) return cache.index;
+    if (cache.pending) return cache.pending;
+    cache.pending = this._fetchHermesCommands().finally(() => { cache.pending = null; });
+    return cache.pending;
+  }
+
+  async _fetchHermesCommands() {
+    const cache = this.hermesCommandCache;
+    try {
+      const res = await this.hermesApi.fetchCommands();
+      if (!res?.ok || !Array.isArray(res.data?.commands)) throw new Error('hermes_commands_unavailable');
+      cache.index = indexHermesCommands(res.data.commands);
+      cache.expiresAt = Date.now() + 30000;
+    } catch {
+      cache.index = indexHermesCommands();
+      cache.expiresAt = Date.now() + 5000;
+    }
+    return cache.index;
+  }
+
+  async _refreshPromptsCommand(inbound, cmd) {
+    const parsed = splitSlashCommand(cmd) ?? { normalizedName: 'refresh-prompts', args: '' };
+    const role = getIdentityRole(inbound.userId, this.config.identity);
+    const entry = { name: 'refresh-prompts', permission: 'admin', apiSupported: true };
+    if (role !== 'owner' && requiredRoleForHermesInvocation(entry, parsed.args) === 'owner') {
+      return this._reply(
+        inbound,
+        '权限不足：全量（all）或指定其他会话（--session）仅限主人执行；请使用不带参数的 /refresh-prompts 仅刷新当前会话。',
+        '/refresh-prompts',
+        { origin: 'hermes' },
+      );
+    }
+    return this._executeHermesSlashCommand(inbound, entry, parsed.args, role);
+  }
+
+  async _handleHermesCommand(inbound, cmd, role) {
+    const parsed = splitSlashCommand(cmd);
+    if (!parsed) {
+      return role === 'owner' ? { handled: false, command: null } : this._deny(inbound, cmd);
+    }
+
+    // Hermes 中 /reset 是 /new 的别名；QQ 桥接由本地 ModelSessionStore 维护会话轮换，
+    // 直接映射至本地 _resetSession 可避免服务端与桥接侧 X-Hermes-Session-Id 脱节。
+    if (parsed.normalizedName === 'reset') {
+      inbound.flags.isCommand = true;
+      return role === 'owner' ? this._resetSession(inbound) : this._deny(inbound, '/reset');
+    }
+
+    const unsupportedHint = BRIDGE_UNSUPPORTED_HERMES_HINTS[parsed.normalizedName];
+    if (unsupportedHint) {
+      inbound.flags.isCommand = true;
+      if (role !== 'owner') return this._deny(inbound, `/${parsed.normalizedName}`);
+      return this._reply(inbound, unsupportedHint, `/${parsed.normalizedName}`, { origin: 'hermes' });
+    }
+
+    const catalog = await this._hermesCommands();
+    const entry = catalog.get(parsed.normalizedName);
+    if (!entry) {
+      return role === 'owner' ? { handled: false, command: null } : this._deny(inbound, cmd);
+    }
+
+    const canonicalSlash = `/${entry.name}`;
+    inbound.flags.isCommand = true;
+
+    if (!entry.apiSupported) {
+      if (role !== 'owner') return this._deny(inbound, canonicalSlash);
+      return this._reply(
+        inbound,
+        `该 Hermes 指令（${canonicalSlash}）仅支持原生会话终端，不支持通过 HTTP 桥接执行。`,
+        canonicalSlash,
+        { origin: 'hermes' },
+      );
+    }
+
+    if (!canUseHermesCommand(role, entry, parsed.args, this.config.identity)) {
+      // 若管理员已获得该命令基础授权，但传入了主人级写/全局参数，给出明确说明
+      if (role === 'admin' && canUseHermesCommand(role, entry, '', this.config.identity)) {
+        return this._reply(
+          inbound,
+          `权限不足：${canonicalSlash} 的该子参数需要主人权限。`,
+          canonicalSlash,
+          { origin: 'hermes' },
+        );
+      }
+      return this._deny(inbound, canonicalSlash);
+    }
+
+    return this._executeHermesSlashCommand(inbound, entry, parsed.args, role);
+  }
+
+  async _executeHermesSlashCommand(inbound, entry, args, role) {
+    const canonicalSlash = `/${entry.name}`;
+    const reply = (text) => this._reply(inbound, stripAffTags(String(text ?? '')).trim() || '（指令已执行，无文本输出）', canonicalSlash, { origin: 'hermes' });
+
+    if (!this.hermesApi?.available || typeof this.hermesApi.executeCommand !== 'function') {
+      return reply('Hermes 管理 API 未配置，无法执行原生斜杠指令。');
+    }
+
+    const sessionId = this.models?.getSessionId?.(inbound.executionKey) ?? null;
+    const sessionKey = deriveHermesScopeKey(inbound.executionKey);
+    const fullCommand = args ? `${canonicalSlash} ${args}` : canonicalSlash;
+
+    const result = await this.hermesApi.executeCommand({
+      command: fullCommand,
+      args,
+      session_id: sessionId,
+      session_key: sessionKey,
+      actor: {
+        platform: 'qq',
+        role,
+        user_id: String(inbound.userId ?? ''),
+        user_name: String(inbound.sender?.displayName ?? ''),
+        chat_type: String(inbound.messageType ?? ''),
+        chat_id: String(inbound.groupId || inbound.userId || ''),
+      },
+    });
+
+    if (!result?.ok) {
+      if (result?.status === 404 && result?.code === 'session_not_found') {
+        return reply('未找到目标 Hermes 会话，请核对会话 ID 或先正常对话一轮。');
+      }
+      if (result?.status === 404 && result?.code === 'unknown_command') {
+        return reply(`当前运行的 Hermes 版本未注册指令 ${canonicalSlash}。`);
+      }
+      if (result?.status === 404) {
+        return reply('Hermes 网关尚未重启加载原生指令接口（/api/commands/execute），重启 Hermes_Gateway 后即可生效。');
+      }
+      if (result?.status === 401) {
+        return reply('Hermes API 密钥无效。');
+      }
+      if (result?.status === 403) {
+        return reply('权限不足：Hermes 服务端拒绝了该指令请求。');
+      }
+      if (result?.status === 409) {
+        return reply(`指令 ${canonicalSlash} 当前无法执行（会话正忙或不支持 HTTP 桥接）。`);
+      }
+      return reply(`Hermes 指令 ${canonicalSlash} 执行失败${result?.status ? `（HTTP ${result.status}）` : ''}，请稍后重试。`);
+    }
+
+    const payload = result.data ?? {};
+    const rawReply = typeof payload.reply === 'string' && payload.reply.trim()
+      ? payload.reply
+      : (payload.type === 'send' && typeof payload.prompt === 'string'
+        ? `该指令生成了提示词模板，请在原生终端执行或直接发送具体需求。`
+        : '（指令已执行）');
+    return this._replyHermesSegmented(inbound, stripAffTags(rawReply).trim(), canonicalSlash);
+  }
+
+  _replyHermesSegmented(inbound, cleanText, command) {
+    const text = cleanText || '（指令已执行）';
+    const maxSegments = 5;
+    const maxSegmentLength = 1200;
+    if (text.length <= maxSegmentLength) {
+      return this._reply(inbound, text, command, { origin: 'hermes' });
+    }
+    const rawPieces = splitIntoSegments(text, { maxSegments: 50, maxSegmentLength });
+    const packed = [];
+    for (const piece of rawPieces) {
+      if (!piece) continue;
+      if (!packed.length) {
+        packed.push(piece);
+        continue;
+      }
+      const prev = packed[packed.length - 1];
+      const candidate = `${prev}\n${piece}`;
+      if (candidate.length <= maxSegmentLength) packed[packed.length - 1] = candidate;
+      else packed.push(piece);
+    }
+    const truncated = packed.length > maxSegments;
+    const segments = (truncated ? packed.slice(0, maxSegments) : packed);
+    if (!segments.length) {
+      return this._reply(inbound, text.slice(0, maxSegmentLength), command, { origin: 'hermes' });
+    }
+    if (truncated) {
+      const notice = '\n…（输出较长，已截断显示前 5 段）';
+      const last = segments.length - 1;
+      segments[last] = segments[last].length + notice.length > maxSegmentLength
+        ? `${segments[last].slice(0, maxSegmentLength - notice.length)}${notice}`
+        : `${segments[last]}${notice}`;
+    }
+    for (let i = 0; i < segments.length; i++) {
+      this._reply(inbound, segments[i], command, { origin: 'hermes', isFirst: i === 0, truncated });
+    }
+    return { handled: true, command, segments, truncated };
   }
 
   _startCollect(inbound, cmd) {
